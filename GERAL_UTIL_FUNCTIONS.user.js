@@ -416,7 +416,12 @@
     overlay.style.borderRadius = "6px";
     document.body.appendChild(overlay);
 
+
+    // overlay: hidden until something is actually downloading
+    overlay.style.display = "none";
+
     function addProgressBar(filename) {
+        overlay.style.display = "";
         const container = document.createElement("div");
         container.style.marginBottom = "8px";
 
@@ -475,13 +480,13 @@
     }
 
     //--------------------------    
-    unsafeWindow.proshack.historical_downloadAllCSVs = async function (origin, destination, { skipDownload = false } = {}) {
-        const maxConcurrent = 4;
+    unsafeWindow.proshack.historical_downloadAllCSVs = async function (origin, destination, { skipDownload = false, onProgress = null, showOverlay = true } = {}) {
+        const maxConcurrent = 5;
         const totalDCP = 16;
         const results = [];
 
         const filename = `${origin}-${destination}-historical-merged.csv`;
-        const [progressBar, progress_container] = addProgressBar(filename);
+        const [progressBar, progress_container] = showOverlay ? addProgressBar(filename) : [null, null];
         if (progressBar) progressBar.style.width = '0%';
 
         // ---------- cached fetch for a single DCP ----------
@@ -527,6 +532,7 @@
             const data = await fetchCSVFetch(dcp);
             results.push(data);
             if (progressBar) progressBar.style.width = `${(results.length / totalDCP) * 100}%`;
+            if (onProgress) { try { onProgress(results.length, totalDCP, dcp); } catch (e) {} }
             return data;
         };
 
@@ -561,6 +567,7 @@
         }
 
         if (progress_container) progress_container.remove();
+        if (!overlay.children.length) overlay.style.display = "none";
         return merged;
     };
 
