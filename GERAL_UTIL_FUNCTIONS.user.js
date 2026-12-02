@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GERAL UTIL FUNCTIONS
 // @namespace    http://tampermonkey.net/
-// @version      0.4
+// @version      0.5
 // @description  usefull functions
 // @match        https://prod-rm.tp.proscloud.com/*
 // @grant        GM_xmlhttpRequest
