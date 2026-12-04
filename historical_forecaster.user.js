@@ -190,7 +190,7 @@
   const SMOOTH_WINDOW_DAYS     = 8;     // centred mean on the time-series chart
   const SMOOTH_PASS2_DAYS = 4; // 2nd pass over the mean; 0 = off
 
-  const ENABLE_DEMAND_POPUP = true;   // true = click a Time Series day to open the demand curves popup
+  const ENABLE_DEMAND_POPUP = false;   // true = click a Time Series day to open the demand curves popup
   const WCLU_MIN_DAYS = 2;                               // week clusters: min observed days in a cell (calendar week)
   const WCLU_MIN_DAYS_POOLED = 3;                        // week clusters: min observed days in a cell (week of year)
   const FUZZY_BAND_MIN = 0.15;                           // fuzzy cells: groups below this share are not drawn
