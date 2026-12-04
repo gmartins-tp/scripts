@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.24.6
-// @description  Validate System Forecasts (Alpha + Lambda): reliability badges, data-quality overview, Booking Curve, Diagnostics
+// @version      0.26.0
+// @description  Validate System Forecasts (Alpha + Lambda) with the STL/YoY engine running locally in the browser (no external server)
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/alasql/4.6.6/alasql.min.js
 // @require      https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js
 // @require      https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js
+// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/rm-local-engine.js
 // @downloadURL  https://github.com/gmartins-tp/scripts/raw/refs/heads/main/historical_forecaster.user.js
 // @updateURL    https://github.com/gmartins-tp/scripts/raw/refs/heads/main/historical_forecaster.user.js
 // @noframes
@@ -17,6 +18,17 @@
 // ==/UserScript==
 
 // ─── STL / YoY Visualiser ───────────────────────────────────────────────────
+// 0.26.0 (Local)
+//  - The STL/YoY engine moved out of this file to rm-local-engine.js, loaded with @require
+//    Engine and results unchanged. This file keeps a small adapter (runLocalJob).
+// 0.25.1 (Local)
+//  - Engine about a third faster (STL loops), results unchanged (bit-identical to 0.25.0).
+// 0.25.0 (Local)
+//  - The STL/YoY analysis now runs inside the browser (Web Worker; main thread if the page blocks workers).
+//    No data is sent to the Hugging Face Space or anywhere else.
+//  - Engine = JavaScript port of the Python backend calendar-v7-holt: Lambda-weighted Alpha, data safeguards,
+//    calendar-aware decomposition (daily STL / weekly STL52 / one-cycle YoY / borrowed / none), regime shift,
+//    statsforecast Holt (AutoETS AAN, damped vs undamped by AICc), trend dampener, weekly tables. Same result format.
 // 0.24.6
 //  - Week of year: one forecast column per ISO week (nearest occurrence); repeated weeks no longer interleave.
 // 0.24.5
@@ -167,7 +179,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.24.6';
+  const UI_VERSION = '0.26.0-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -178,7 +190,7 @@
   const SMOOTH_WINDOW_DAYS     = 8;     // centred mean on the time-series chart
   const SMOOTH_PASS2_DAYS = 4; // 2nd pass over the mean; 0 = off
 
-  const ENABLE_DEMAND_POPUP = false;   // true = click a Time Series day to open the demand curves popup
+  const ENABLE_DEMAND_POPUP = true;   // true = click a Time Series day to open the demand curves popup
   const WCLU_MIN_DAYS = 2;                               // week clusters: min observed days in a cell (calendar week)
   const WCLU_MIN_DAYS_POOLED = 3;                        // week clusters: min observed days in a cell (week of year)
   const FUZZY_BAND_MIN = 0.15;                           // fuzzy cells: groups below this share are not drawn
@@ -5778,9 +5790,36 @@ function renderTriage() {
     const first = raw.split('\n')[0];
     if (/busy/i.test(first)) return 'Server busy — try again in a few minutes.';
     if (/not_found|unknown job/i.test(first)) return 'The backend lost the job (it restarted or the job expired). Try again.';
-    if (/timed? ?out|maxWait|too long/i.test(first)) return 'The analysis took longer than 12 minutes and was stopped.';
+    if (/timed? ?out|maxWait|too long/i.test(first)) return 'The analysis took too long and was stopped.';
     return first.length > 300 ? first.slice(0, 300) + '…' : first;
   }
+
+  // >>> RM LOCAL ENGINE >>>
+  // The STL/YoY engine and its runner are in lib/rm-local-engine.js
+  // (github.com/gmartins-tp/scripts), loaded by the @require line in the
+  // header: pinned to a git tag and checked with sha256 by Tampermonkey.
+  // That file defines the global RMLocalEngine.
+  const RM_ENGINE_SERIES = '1.1';             // accepted engine versions: 1.1.x
+  let rmEngineChecked = false;
+
+  function rmEngine() {
+    const lib = typeof RMLocalEngine !== 'undefined' ? RMLocalEngine : null;
+    if (!lib || typeof lib.runLocalJob !== 'function') {
+      throw new Error('The local engine (rm-local-engine.js) did not load. Check its @require line in the script header, then save the script again so Tampermonkey downloads it.');
+    }
+    if (!rmEngineChecked) {
+      rmEngineChecked = true;
+      if (!String(lib.VERSION).startsWith(RM_ENGINE_SERIES + '.')) {
+        console.warn(`[RM AI] rm-local-engine.js is v${lib.VERSION}; this script expects v${RM_ENGINE_SERIES}.x`);
+      }
+    }
+    return lib;
+  }
+
+  function runLocalJob(payload, opts) {
+    try { return rmEngine().runLocalJob(payload, opts); } catch (e) { return Promise.reject(e); }
+  }
+  // <<< RM LOCAL ENGINE <<<
 
   // ─── Button logic ────────────────────────────────────────────────────────────
 
@@ -5940,7 +5979,7 @@ function renderTriage() {
         uiVersion: UI_VERSION
       };
 
-      const stlClient = new unsafeWindow.HFGradioAPI("https://mithus-stl.hf.space/gradio_api/call");
+      // Local engine: the analysis runs in this browser; nothing is uploaded.
 
       const commonPayload = {
         rows: rawRows,
@@ -5954,27 +5993,20 @@ function renderTriage() {
         influenced_lambda_col: "Final Lambda Influenced"  
       };
 
-      const pollOpts = (name) => ({
-        maxWaitMs: 720000,
-        pollInterval: 5000,
-        onStatus: (s) => {
-          console.log(`[STL/YoY ${name}] poll:`, s.status);
-          progress.status(name.toLowerCase(), s.status);
-        }
+      const jobOpts = (name) => ({
+        onProgress: (p) => progress.status(name, `${p.done}/${p.total} series`)
       });
 
-      progress.status('alpha', 'submitting');
-      progress.status('lambda', 'submitting');
+      progress.status('alpha', 'starting');
+      progress.status('lambda', 'starting');
 
-      const alphaJob = stlClient.pollJob(
-        "submit_stl_yoy", "check_stl_yoy",
+      const alphaJob = runLocalJob(
         { ...commonPayload, value_col: "Final Alpha Seasonal", influenced_col: "Final Alpha Influenced" },
-        pollOpts('Alpha')
+        jobOpts('alpha')
       );
-      const lambdaJob = stlClient.pollJob(
-        "submit_stl_yoy", "check_stl_yoy",
+      const lambdaJob = runLocalJob(
         { ...commonPayload, value_col: "Final Lambda Seasonal", influenced_col: "Final Lambda Influenced" },
-        pollOpts('Lambda')
+        jobOpts('lambda')
       );
 
       // One type failing must not throw away the other
@@ -6016,7 +6048,7 @@ function renderTriage() {
   // to the page on load, and above 64 MiB injection fails for EVERY script.
   const CACHE_DB      = 'rm-ai-stl-cache';
   const CACHE_STORE   = 'results';
-  const CACHE_VERSION = 'v13';          // bump after backend / result-format changes
+  const CACHE_VERSION = 'v14-local';    // bump after backend / result-format changes
   const cachedKeys    = new Set();     // in-memory index → synchronous badge checks
   let indexDay = null;
 
