@@ -6,11 +6,19 @@
 //
 // Loaded by the userscript through @require, pinned to a git tag and checked
 // with sha256. Defines one global:
-//   RMLocalEngine.VERSION                  engine version, e.g. '1.1.0'
+//   RMLocalEngine.VERSION                  engine version, e.g. '1.2.0'
 //   RMLocalEngine.runLocalJob(payload, { onProgress })  -> Promise<result>
 //       runs in a Web Worker where the page allows one, otherwise in the
 //       page itself in ~25 ms slices (the PROS page blocks workers).
 //   RMLocalEngine.create()                 engine instance (runStlYoy, ...)
+//
+// 1.2.0: optional payload settings for the two yearly STL stages (daily
+//   period 365 and weekly period 52):
+//     seasonal_deg: 1 (default, as before) | 0 (flat seasonal across years)
+//     stl_extend:   false (default, as before) | true (extend both ends with a
+//                   damped-trend forecast of the seasonally adjusted series,
+//                   run STL, then cut the extension off again)
+//   Defaults give exactly the 1.1.x results.
 //
 // After changing this file: bump ENGINE_VERSION, commit, create a new tag,
 // then update the @require URL (tag) and #sha256= in the userscript.
@@ -38,7 +46,7 @@
   function rmLocalStlEngine() {
     'use strict';
 
-    const ENGINE_VERSION = '1.1.0';
+    const ENGINE_VERSION = '1.2.0';
     const BACKEND_VERSION = 'calendar-v7-holt';
     const DAY = 86400000;
 
@@ -1026,11 +1034,49 @@
     }
     function fitStl(stl, tick) { return tick ? drive(stl.fitSteps(), tick) : stl.fit(); }
 
-    async function dailyPath(days, y, s, tick) {
+    // ── yearly STL stage settings (payload seasonal_deg / stl_extend) ─────────
+    const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, extend: false });
+    function stlTrendLength(P, seasonal) {
+      let t = Math.ceil(1.5 * P / (1 - 1.5 / seasonal));
+      return t + (t % 2 === 0 ? 1 : 0);
+    }
+    // STL on the series extended at both ends: a damped-trend ETS(A,Ad,N) of the
+    // seasonally adjusted values (first-pass seasonal removed) is forecast forward
+    // and backcast (forecast of the reversed series) for half the trend window,
+    // the first-pass seasonal is added back, STL runs on the longer series and the
+    // extension is cut off. The extension uses the recent observations, not the
+    // first-pass trend, so it does not repeat that trend's end lag.
+    // If the extension cannot be built, the plain STL result is returned.
+    async function fitStlYearly(x, opts, extend, tick) {
+      const base = await fitStl(new STL(x, opts), tick);
+      if (!extend) return { fit: base, ext: { applied: false, pad: 0 } };
+      const P = opts.period, n = x.length;
+      const pad = Math.min(Math.ceil(stlTrendLength(P, opts.seasonal || 7) / 2), n);
+      try {
+        const S = base.seasonal, sa = x.map((v, i) => v - S[i]);
+        const lo = [0.0001, 0.0001, 0.0001, 0.8], hi = [0.9999, 0.9999, 0.9999, 0.98];
+        const fF = await drive(etsModelSteps(sa, 'A', true, NaN, lo, hi), tick);
+        const fB = await drive(etsModelSteps(sa.slice().reverse(), 'A', true, NaN, lo, hi), tick);
+        const fwd = Array.from(etsForecast(fF, pad), (v, k) => v + S[n - P + (k % P)]);
+        const bwd = Array.from(etsForecast(fB, pad)).reverse().map((v, k) => v + S[(((k - pad) % P) + P) % P]);
+        const ext = bwd.concat(x, fwd);
+        if (!ext.every(Number.isFinite)) throw new Error('extension is not finite');
+        const r = await fitStl(new STL(ext, opts), tick);
+        const cut = (a) => a.slice(pad, pad + n);
+        return { fit: { seasonal: cut(r.seasonal), trend: cut(r.trend), resid: cut(r.resid), weights: cut(r.weights) },
+                 ext: { applied: true, pad } };
+      } catch (e) {
+        return { fit: base, ext: { applied: false, pad: 0, fallback: String((e && e.message) || e) } };
+      }
+    }
+
+    async function dailyPath(days, y, s, tick, stl = STL_DEFAULT) {
       const g = boundedGrid(s.map(r => r.d), s.map(r => r.ly), 1, CFG.MAX_DAILY_GAP);
       if (g.result.some(Number.isNaN)) throw ValueError(`Daily grid still has gaps longer than ${CFG.MAX_DAILY_GAP} days`);
       const weekly = await fitStl(new STL(g.result, { period: 7, robust: true }), tick);
-      const yearly = await fitStl(new STL(weekly.trend.map((v, i) => v + weekly.resid[i]), { period: 365, robust: true }), tick);
+      const yr = await fitStlYearly(weekly.trend.map((v, i) => v + weekly.resid[i]),
+        { period: 365, robust: true, seasonal_deg: stl.seasonal_deg }, stl.extend, tick);
+      const yearly = yr.fit;
       const obs = [];
       g.observed.forEach((o, k) => { if (o) obs.push(k); });
       const byDow = new Map();
@@ -1047,7 +1093,7 @@
       const labs = [...bins.keys()].sort((a, b) => a - b);
       return {
         comp, dow, method: 'daily_stl',
-        info: { gap_info: g.info, long_gap: false, annual_coverage_ok: true, median_polish_converged: null, donor: null },
+        info: { gap_info: g.info, long_gap: false, annual_coverage_ok: true, median_polish_converged: null, donor: null, stl_extension: yr.ext },
         profileDates: labs, profileValues: labs.map(l => groupMean(bins.get(l))),
       };
     }
@@ -1107,7 +1153,7 @@
       return best;
     }
 
-    async function weeklyPath(days, y, s, donorCandidates, dcp, tick, nIter = 50, tol = 1e-5) {
+    async function weeklyPath(days, y, s, donorCandidates, dcp, tick, stl = STL_DEFAULT, nIter = 50, tol = 1e-5) {
       const weekKeys = [...new Set(s.map(r => r.week))].sort((a, b) => a - b);
       const wIdx = new Map(weekKeys.map((w, i) => [w, i]));
       const rowsByWeek = weekKeys.map(() => []);
@@ -1139,7 +1185,7 @@
       const longGap = g.result.some(Number.isNaN);
       const wk = longGap ? g.gridDays.map((t, k) => (Number.isNaN(g.result[k]) ? npInterp(t, g.vx, g.vy) : g.result[k])) : g.result;
       const n = wk.length;
-      let T, S, method, donor = null, coverageOk = false;
+      let T, S, method, donor = null, coverageOk = false, stlExt = { applied: false, pad: 0 };
       if (longGap) {
         T = rollingMean(wk, 13); S = new Array(n).fill(0); method = 'none';
       } else {
@@ -1147,8 +1193,8 @@
         const obsShare = g.observed.filter(Boolean).length / n;
         const yoyOk = !coverageOk && n >= 65 && n < 105 && obsShare >= CFG.MIN_OBSERVED_SHARE;
         if (coverageOk) {
-          const f = await fitStl(new STL(wk, { period: 52, robust: true }), tick);
-          T = f.trend; S = f.seasonal; method = 'stl52';
+          const r52 = await fitStlYearly(wk, { period: 52, robust: true, seasonal_deg: stl.seasonal_deg }, stl.extend, tick);
+          T = r52.fit.trend; S = r52.fit.seasonal; method = 'stl52'; stlExt = r52.ext;
         } else if (yoyOk) {
           [T, S] = yoyOneCycle(wk); method = 'yoy_one_cycle';
         } else {
@@ -1170,7 +1216,7 @@
         comp, dow: dowMap, method,
         info: {
           gap_info: g.info, long_gap: longGap, annual_coverage_ok: coverageOk,
-          median_polish_converged: converged, median_polish_iterations: iterations,
+          median_polish_converged: converged, median_polish_iterations: iterations, stl_extension: stlExt,
           donor: method === 'borrowed' && donor
             ? { source: donor.source, variance_explained: donor.gain, slope: donor.slope, overlap_weeks: donor.overlap_weeks }
             : null,
@@ -1179,7 +1225,7 @@
       };
     }
 
-    async function stlComponents(days, y, donorCandidates, dcp, tick) {
+    async function stlComponents(days, y, donorCandidates, dcp, tick, stl = STL_DEFAULT) {
       const s = days.map((d, k) => ({ d, y: y[k], dow: dowOf(d), week: mondayOf(d), ly: Math.log(y[k]) })).filter(r => r.y > 0);
       if (!s.length) throw ValueError('No positive observations to decompose');
       const spanDays = s[s.length - 1].d - s[0].d + 1;
@@ -1187,7 +1233,7 @@
       const stable = scheduleStable(s);
       const [useDaily, dailyChecks] = dailyEligible(s, stable);
       await pause(tick);
-      const r = useDaily ? await dailyPath(days, y, s, tick) : await weeklyPath(days, y, s, donorCandidates, dcp, tick);
+      const r = useDaily ? await dailyPath(days, y, s, tick, stl) : await weeklyPath(days, y, s, donorCandidates, dcp, tick, stl);
       const identifiable = dowComponents(s) === 1;
       const converged = r.info.median_polish_converged;
       const donorEligible = (r.method === 'daily_stl' || r.method === 'stl52') && identifiable && converged !== false;
@@ -1449,7 +1495,7 @@
       const lastFit = days[days.length - 1];
       const forecastNeeded = Math.max(0, maxFull - lastFit);
 
-      const { comp, info } = await stlComponents(days, y, donorCandidates, dcp, ctx.tick);
+      const { comp, info } = await stlComponents(days, y, donorCandidates, dcp, ctx.tick, ctx.stl);
       await pause(ctx.tick);
       const dowFactors = info.dow_factors;
       if (departure !== 'ALL' && info.donor_eligible) {
@@ -1476,6 +1522,12 @@
         seasonal_strength: componentStrength(seasonal, residual),
         damp_factor_used: String(dcp === 1 ? (dampFactor === 'auto' ? 'auto' : pyFloatStr(dampFactor)) : '0.32'),
         decomp_method: info.decomp_method,
+        // yearly STL stage settings; they only act when decomp_method is daily_stl or stl52
+        stl_settings: {
+          seasonal_deg: ctx.stl.seasonal_deg, extend: ctx.stl.extend,
+          used: info.decomp_method === 'daily_stl' || info.decomp_method === 'stl52',
+          extension: info.stl_extension || { applied: false, pad: 0 },
+        },
         has_yearly_seasonality: info.has_yearly_seasonality,
         obs_density: info.density,
         span_days: info.span_days,
@@ -1558,6 +1610,10 @@
       }
       if (dampFactor !== 'auto') dampFactor = clip(Number(dampFactor), 0.0, 1.0);
       const bypass = !!payload.bypass_dampener;
+      const sdegIn = payload.seasonal_deg ?? 1;
+      const seasonalDeg = Number(sdegIn);
+      if (seasonalDeg !== 0 && seasonalDeg !== 1) throw ValueError(`seasonal_deg must be 0 or 1; got ${sdegIn}`);
+      const stl = Object.freeze({ seasonal_deg: seasonalDeg, extend: payload.stl_extend === true || payload.stl_extend === 'true' });
       const metric = detectMetric(valueCol, influencedCol);
       if (metric === 'alpha' && !(lambdaCol && infLambdaCol)) {
         throw ValueError("Alpha requires 'Lambda column' and 'Influenced Lambda column' (Lambda-weighted daily average).");
@@ -1613,7 +1669,7 @@
       const byDcp = new Map();
       for (const r of data) { if (!byDcp.has(r.dcp)) byDcp.set(r.dcp, []); byDcp.get(r.dcp).push(r); }
 
-      const ctx = { metric, dampFactor, bypass, donorCandidates: new Map(), holt: {}, tick };
+      const ctx = { metric, dampFactor, bypass, stl, donorCandidates: new Map(), holt: {}, tick };
       const results = {};
       const total = runs.length * maxDcp;
       let done = 0;
@@ -1639,6 +1695,7 @@
         backend_version: `${BACKEND_VERSION} (local JS ${ENGINE_VERSION})`,
         engine: `local-js ${ENGINE_VERSION}`,
         trend_models: ctx.holt,
+        stl_settings: { seasonal_deg: stl.seasonal_deg, extend: stl.extend },
         generated_at: new Date().toISOString().slice(0, 19) + 'Z',
       });
     }
