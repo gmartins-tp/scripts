@@ -20,6 +20,17 @@
 //                   run STL, then cut the extension off again)
 //   Defaults give exactly the 1.1.x results.
 //
+// 1.2.1: faster STL, same results bit for bit: the low-pass and trend loess
+//   coefficients are built once and reused while their weights cannot change
+//   (low-pass: the whole fit; trend: both inner passes of an outer iteration).
+//   About 1.5x faster on the daily path; extra memory while a yearly STL runs:
+//   ~9 MB for 3 years of daily data (~15 MB with stl_extend), freed afterwards.
+//
+// 1.3.0: STL_JUMPS setting at the top of the engine: loess "jumps" for the
+//   yearly STL stages (fit every k-th point, interpolate in between). All 1 by
+//   default = exactly the 1.2.1 results. Set the same values in the Python
+//   backend (statsmodels STL trend_jump / low_pass_jump) to keep parity.
+//
 // After changing this file: bump ENGINE_VERSION, commit, create a new tag,
 // then update the @require URL (tag) and #sha256= in the userscript.
 // ===========================================================================
@@ -36,7 +47,8 @@
   //    windows, np.interp, banker's rounding).
   //  - STL: the statsmodels-compatible STL class from the attached browser port,
   //    made faster without changing any result (cached tricube weights, fused
-  //    loops, zero-weight points skipped): bit-identical to the plain port.
+  //    loops, zero-weight points skipped, cached low-pass/trend loess
+  //    coefficients): bit-identical to the plain port.
   //  - Main-thread mode: given opts.yieldFn, the work is cut into slices of
   //    opts.sliceMs (default 25 ms) and yieldFn() is awaited between slices.
   //  - Trend model: port of statsforecast Holt = AutoETS("AAN", damped=None):
@@ -46,7 +58,7 @@
   function rmLocalStlEngine() {
     'use strict';
 
-    const ENGINE_VERSION = '1.2.0';
+    const ENGINE_VERSION = '1.3.0';
     const BACKEND_VERSION = 'calendar-v7-holt';
     const DAY = 86400000;
 
@@ -73,6 +85,25 @@
       ALPHA_STRICT: false,
       WEIGHT_EPSILON: 1e-12,
     };
+
+    // ── STL jump settings (speed vs. exactness) ─────────────────────────────────
+    // The loess smoother is fitted every <jump> points and linearly interpolated
+    // in between (statsmodels STL trend_jump / low_pass_jump / seasonal_jump).
+    // 1 = fit every point (statsmodels default, matches the Python backend as is).
+    // Recommended for speed: daily_365 trend_jump 70, low_pass_jump 37 (~10% of
+    // the 697 / 367-day windows): ~5x faster overall, forecasts move ~0.05%
+    // (median). Use the SAME values in the Python backend.
+    // weekly_52 is cheap already; leave it at 1 unless you have a reason.
+    const STL_JUMPS = {
+      daily_365: { trend_jump: 1, low_pass_jump: 1, seasonal_jump: 1 },   // daily path, yearly stage
+      weekly_52: { trend_jump: 1, low_pass_jump: 1, seasonal_jump: 1 },   // weekly path (stl52)
+    };
+    for (const [stage, j] of Object.entries(STL_JUMPS)) {
+      for (const [k, v] of Object.entries(j)) {
+        if (!Number.isInteger(v) || v < 1) throw new Error(`STL_JUMPS.${stage}.${k} must be a positive integer; got ${v}`);
+      }
+    }
+    const stlJumpsFor = (period) => (period === 365 ? STL_JUMPS.daily_365 : period === 52 ? STL_JUMPS.weekly_52 : null);
 
     // ── errors named like the Python exceptions (the UI shows "ValueError: …") ──
     function pyError(name, message) { const e = new Error(message); e.name = name; return e; }
@@ -356,6 +387,9 @@
             this._season = new Float64Array(this.nobs);
             this._rw = new Float64Array(this.nobs).fill(1.0);
             this._work = Array.from({ length: 7 }, () => new Float64Array(this.nobs + 2 * this._period));
+            // cached smoother coefficients (see _smooth); _rwVersion changes whenever _rw does
+            this._rwVersion = 0;
+            this._plans = { lp: null, tr: null };
         }
 
         _isPosInt(x, odd) {
@@ -382,6 +416,7 @@
             this._season.fill(0);
             this._trend.fill(0);
             this._rw.fill(1.0);
+            this._rwVersion++;
             let k = 0;
             while (true) {
                 for (let j = 0; j < inner_iter; j++) { yield* this._onestpSteps(); yield; }
@@ -416,13 +451,129 @@
             this._ss();
             yield;
             this._fts();
-            this._ess(work[2], n, nl, ildeg, nljump, false, work[3], work[0], work[4]);
+            this._smooth('lp', work[2], n, nl, ildeg, nljump, false, work[3], work[0], work[4]);
             yield;
             for (let i = 0; i < n; i++) {
                 season[i] = work[1][np + i] - work[0][i];
                 work[0][i] = y[i] - season[i];
             }
-            this._ess(work[0], n, nt, itdeg, ntjump, this._use_rw, rw, trend, work[2]);
+            this._smooth('tr', work[0], n, nt, itdeg, ntjump, this._use_rw, rw, trend, work[2]);
+        }
+
+        // ── cached low-pass / trend smoother (same results as _ess, bit for bit) ──
+        // With njump 1, _ess is a fixed linear map ys = C·y: the loess weights of
+        // every point depend only on the geometry (n, len_, ideg) and, in robust
+        // passes, on _rw, which only changes between outer iterations. So the
+        // coefficients are built once with exactly the arithmetic of _est and then
+        // reused: the low-pass for the whole fit (32 passes when robust), the trend
+        // for the 2nd inner pass of each outer iteration. Each output keeps its sum
+        // order; the apply step runs 4 outputs at once so the CPU can overlap
+        // their independent add chains.
+        _smooth(role, y, n, len_, ideg, njump, userw, rw, ys, res) {
+            if (n < 2 || Math.min(njump, n - 1) !== 1) { this._ess(y, n, len_, ideg, njump, userw, rw, ys, res); return; }
+            const ver = userw ? this._rwVersion : -1;
+            const p = this._plans[role];
+            if (p && p.n === n && p.len === len_ && p.ideg === ideg && p.ver === ver) STL._applyPlan(p, y, ys);
+            else this._buildPlan(role, n, len_, ideg, userw, rw, ver, y, ys);
+        }
+
+        // Builds the coefficients and, in the same sweep, computes ys exactly as _est does.
+        _buildPlan(role, n, len_, ideg, userw, rw, ver, y, ys) {
+            let p = this._plans[role];
+            if (!p || p.n !== n || p.len !== len_ || p.ideg !== ideg) {
+                // windows exactly as _ess hands them to _est (njump 1)
+                const lo = new Int32Array(n), cnt = new Int32Array(n), off = new Int32Array(n), hs = new Int32Array(n);
+                const slide = len_ < n, nsh = Math.floor((len_ + 2) / 2);
+                let nleft = 1, nright = slide ? len_ : n, total = 0;
+                for (let i = 0; i < n; i++) {
+                    if (slide && i + 1 > nsh && nright !== n) { nleft++; nright++; }
+                    const xs = i + 1;
+                    let h = Math.max(xs - nleft, nright - xs);
+                    if (len_ > n) h += Math.floor((len_ - n) / 2);
+                    const R = (STL._kernel(h).length - 1) >> 1;
+                    const l = Math.max(nleft - 1, xs - R - 1), hi = Math.min(nright, xs + R);
+                    lo[i] = l; cnt[i] = hi > l ? hi - l : 0; off[i] = total; hs[i] = h; total += cnt[i];
+                }
+                p = { n, len: len_, ideg, ver: NaN, lo, cnt, off, hs, bad: new Uint8Array(n), C: new Float64Array(total) };
+                this._plans[role] = p;
+            }
+            // coefficients: passes 1-3 of _est, then the factor that multiplies y[j] in its pass 4
+            const C = p.C, rng = n - 1;
+            for (let i = 0; i < n; i++) {
+                const xs = i + 1, h = p.hs[i], K = STL._kernel(h), R = (K.length - 1) >> 1;
+                const l = p.lo[i], hi = l + p.cnt[i], kOff = R + 1 - xs, o = p.off[i] - l;   // C index of j is j + o
+                let a = 0;
+                if (userw) { for (let j = l; j < hi; j++) { const wj = K[j + kOff] * rw[j]; C[j + o] = wj; a += wj; } }
+                else { for (let j = l; j < hi; j++) { const wj = K[j + kOff]; C[j + o] = wj; a += wj; } }
+                if (a <= 0) { p.bad[i] = 1; ys[i] = y[i]; continue; }       // _est returns NaN -> y[i]
+                p.bad[i] = 0;
+                let s = 0;
+                if (h > 0 && ideg > 0) {
+                    let m = 0;
+                    for (let j = l; j < hi; j++) { const wj = C[j + o] / a; C[j + o] = wj; m += wj * (j + 1); }
+                    let b = xs - m;
+                    let c = 0;
+                    for (let j = l; j < hi; j++) { const d = j + 1 - m; c += C[j + o] * (d * d); }
+                    if (Math.sqrt(c) > 0.001 * rng) {
+                        b /= c;
+                        for (let j = l; j < hi; j++) { const f = C[j + o] * (b * (j + 1 - m) + 1.0); C[j + o] = f; s += f * y[j]; }
+                    } else {                                                 // the factor is w[j] itself
+                        for (let j = l; j < hi; j++) s += C[j + o] * y[j];
+                    }
+                } else {
+                    for (let j = l; j < hi; j++) { const f = C[j + o] / a; C[j + o] = f; s += f * y[j]; }
+                }
+                ys[i] = s !== s ? y[i] : s;
+            }
+            p.ver = ver;
+        }
+
+        static _applyPlan(p, y, ys) {
+            const n = p.n, C = p.C, lo = p.lo, cnt = p.cnt, off = p.off, bad = p.bad;
+            let i = 0;
+            for (; i + 4 <= n; i += 4) {
+                const c0 = cnt[i], c1 = cnt[i + 1], c2 = cnt[i + 2], c3 = cnt[i + 3];
+                const o0 = off[i], o1 = off[i + 1], o2 = off[i + 2], o3 = off[i + 3];
+                const l0 = lo[i], l1 = lo[i + 1], l2 = lo[i + 2], l3 = lo[i + 3];
+                const cm = Math.min(c0, c1, c2, c3);
+                let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                for (let t = 0; t < cm; t++) {
+                    s0 += C[o0 + t] * y[l0 + t];
+                    s1 += C[o1 + t] * y[l1 + t];
+                    s2 += C[o2 + t] * y[l2 + t];
+                    s3 += C[o3 + t] * y[l3 + t];
+                }
+                for (let t = cm; t < c0; t++) s0 += C[o0 + t] * y[l0 + t];
+                for (let t = cm; t < c1; t++) s1 += C[o1 + t] * y[l1 + t];
+                for (let t = cm; t < c2; t++) s2 += C[o2 + t] * y[l2 + t];
+                for (let t = cm; t < c3; t++) s3 += C[o3 + t] * y[l3 + t];
+                ys[i] = bad[i] ? y[i] : (s0 !== s0 ? y[i] : s0);
+                ys[i + 1] = bad[i + 1] ? y[i + 1] : (s1 !== s1 ? y[i + 1] : s1);
+                ys[i + 2] = bad[i + 2] ? y[i + 2] : (s2 !== s2 ? y[i + 2] : s2);
+                ys[i + 3] = bad[i + 3] ? y[i + 3] : (s3 !== s3 ? y[i + 3] : s3);
+            }
+            for (; i < n; i++) {
+                const c0 = cnt[i], o0 = off[i], l0 = lo[i];
+                let s0 = 0;
+                for (let t = 0; t < c0; t++) s0 += C[o0 + t] * y[l0 + t];
+                ys[i] = bad[i] ? y[i] : (s0 !== s0 ? y[i] : s0);
+            }
+        }
+
+        // tricube weights K[R + d] at integer distance |d| <= R = floor(0.999h), cached by h
+        static _kernel(h) {
+            const cache = STL._kernels || (STL._kernels = new Map());
+            let K = cache.get(h);
+            if (!K) {
+                const h9 = 0.999 * h, h1 = 0.001 * h, R = Math.floor(h9);
+                K = new Float64Array(2 * R + 1);
+                for (let r = 0; r <= R; r++) {
+                    const v = r <= h1 ? 1.0 : Math.pow(1.0 - Math.pow(r / h, 3), 3);
+                    K[R + r] = v; K[R - r] = v;
+                }
+                cache.set(h, K);
+            }
+            return K;
         }
 
         // Same arithmetic as the statsmodels loess step (every sum is taken in the
@@ -435,18 +586,7 @@
             const rng = n - 1;
             let h = Math.max(xs - nleft, nright - xs);
             if (len_ > n) h += Math.floor((len_ - n) / 2);
-            const cache = STL._kernels || (STL._kernels = new Map());
-            let K = cache.get(h);
-            if (!K) {
-                // K[R + d] = tricube weight at integer distance |d| <= R = floor(0.999h)
-                const h9 = 0.999 * h, h1 = 0.001 * h, R = Math.floor(h9);
-                K = new Float64Array(2 * R + 1);
-                for (let r = 0; r <= R; r++) {
-                    const v = r <= h1 ? 1.0 : Math.pow(1.0 - Math.pow(r / h, 3), 3);
-                    K[R + r] = v; K[R - r] = v;
-                }
-                cache.set(h, K);
-            }
+            const K = STL._kernel(h);
             const R = (K.length - 1) >> 1;
             // window positions j (0-based) with |j + 1 - xs| <= R
             const lo = Math.max(nleft - 1, xs - R - 1), hi = Math.min(nright, xs + R);
@@ -560,6 +700,7 @@
         }
 
         _rwts() {
+            this._rwVersion++;
             const y = this._ya, n = this.nobs, fit = this._work[0], rw = this._rw;
             for (let i = 0; i < n; i++) rw[i] = Math.abs(y[i] - fit[i]);
             const rwCopy = Float64Array.from(rw);
@@ -1048,6 +1189,8 @@
     // first-pass trend, so it does not repeat that trend's end lag.
     // If the extension cannot be built, the plain STL result is returned.
     async function fitStlYearly(x, opts, extend, tick) {
+      const jumps = stlJumpsFor(opts.period);
+      if (jumps) opts = Object.assign({}, opts, jumps);
       const base = await fitStl(new STL(x, opts), tick);
       if (!extend) return { fit: base, ext: { applied: false, pad: 0 } };
       const P = opts.period, n = x.length;
@@ -1527,6 +1670,7 @@
           seasonal_deg: ctx.stl.seasonal_deg, extend: ctx.stl.extend,
           used: info.decomp_method === 'daily_stl' || info.decomp_method === 'stl52',
           extension: info.stl_extension || { applied: false, pad: 0 },
+          jumps: info.decomp_method === 'daily_stl' ? STL_JUMPS.daily_365 : info.decomp_method === 'stl52' ? STL_JUMPS.weekly_52 : null,
         },
         has_yearly_seasonality: info.has_yearly_seasonality,
         obs_density: info.density,
@@ -1695,7 +1839,7 @@
         backend_version: `${BACKEND_VERSION} (local JS ${ENGINE_VERSION})`,
         engine: `local-js ${ENGINE_VERSION}`,
         trend_models: ctx.holt,
-        stl_settings: { seasonal_deg: stl.seasonal_deg, extend: stl.extend },
+        stl_settings: { seasonal_deg: stl.seasonal_deg, extend: stl.extend, jumps: STL_JUMPS },
         generated_at: new Date().toISOString().slice(0, 19) + 'Z',
       });
     }
