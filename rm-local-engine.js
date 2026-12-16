@@ -6,7 +6,7 @@
 //
 // Loaded by the userscript through @require, pinned to a git tag and checked
 // with sha256. Defines one global:
-//   RMLocalEngine.VERSION                  engine version, e.g. '1.2.0'
+//   RMLocalEngine.VERSION                  engine version, e.g. '1.4.0'
 //   RMLocalEngine.runLocalJob(payload, { onProgress })  -> Promise<result>
 //       runs in a Web Worker where the page allows one, otherwise in the
 //       page itself in ~25 ms slices (the PROS page blocks workers).
@@ -30,6 +30,17 @@
 //   yearly STL stages (fit every k-th point, interpolate in between). All 1 by
 //   default = exactly the 1.2.1 results. Set the same values in the Python
 //   backend (statsmodels STL trend_jump / low_pass_jump) to keep parity.
+//
+// 1.4.0: third yearly seasonal fit, STR (Dokumentov & Hyndman), through
+//   stR.js (window.stR, loaded by its own @require before this file):
+//     seasonal_method: 'stl' (default, as before) | 'str'
+//   'str' replaces the two yearly STL stages (period 365 / 52) with
+//   stR.AutoSTRAsync(series, [period]); lambdas chosen by cross-validation.
+//   stl_extend works with it too; seasonal_deg and STL_JUMPS do not apply.
+//   If STR fails on a series, that series falls back to STL (noted in
+//   stl_settings.yearly_fit.fallback). STR runs on the page's main thread
+//   (stR.js is not inside the engine's own worker).
+//   Defaults give exactly the 1.3.0 results.
 //
 // After changing this file: bump ENGINE_VERSION, commit, create a new tag,
 // then update the @require URL (tag) and #sha256= in the userscript.
@@ -58,7 +69,7 @@
   function rmLocalStlEngine() {
     'use strict';
 
-    const ENGINE_VERSION = '1.3.0';
+    const ENGINE_VERSION = '1.4.0';
     const BACKEND_VERSION = 'calendar-v7-holt';
     const DAY = 86400000;
 
@@ -1176,24 +1187,67 @@
     function fitStl(stl, tick) { return tick ? drive(stl.fitSteps(), tick) : stl.fit(); }
 
     // ── yearly STL stage settings (payload seasonal_deg / stl_extend) ─────────
-    const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, extend: false });
+    const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, extend: false, method: 'stl', strWorkers: undefined });
     function stlTrendLength(P, seasonal) {
       let t = Math.ceil(1.5 * P / (1 - 1.5 / seasonal));
       return t + (t % 2 === 0 ? 1 : 0);
     }
-    // STL on the series extended at both ends: a damped-trend ETS(A,Ad,N) of the
-    // seasonally adjusted values (first-pass seasonal removed) is forecast forward
-    // and backcast (forecast of the reversed series) for half the trend window,
-    // the first-pass seasonal is added back, STL runs on the longer series and the
-    // extension is cut off. The extension uses the recent observations, not the
-    // first-pass trend, so it does not repeat that trend's end lag.
-    // If the extension cannot be built, the plain STL result is returned.
-    async function fitStlYearly(x, opts, extend, tick) {
+    // ── STR (stR.js, AutoSTRAsync) as the yearly seasonal fit ────────────────
+    // Seasonal knots per period. null = AutoSTR default (period + 1 knots). 365 → 53 knots (about one a week):
+    // the yearly shape is a smooth curve anyway, and ~7x fewer coefficients keep each daily series to seconds.
+    const STR_KNOTS = { 365: 53, 52: null };
+    const STR_RELTOL = 0.001;                 // AutoSTR default; 0.005 is faster with slightly coarser lambdas
+    function strLib() {
+      const lib = (typeof stR !== 'undefined' && stR)
+        || (typeof globalThis !== 'undefined' && globalThis.stR) || (typeof self !== 'undefined' && self.stR) || null;
+      if (!lib || typeof lib.AutoSTRAsync !== 'function') {
+        throw ValueError('stR.js is not loaded (window.stR.AutoSTRAsync missing). Add its @require line before rm-local-engine.js.');
+      }
+      return lib;
+    }
+    // One STR fit of x with one seasonal period → same shape as an STL fit
+    async function fitStrOnce(x, P, stl) {
+      const nsk = STR_KNOTS[P];
+      const res = await strLib().AutoSTRAsync(Array.from(x), [P], {
+        robust: false, reltol: STR_RELTOL,
+        ...(nsk ? { nsKnots: [nsk] } : {}),
+        ...(stl.strWorkers != null ? { workers: stl.strWorkers } : {}),
+      });
+      const T = res.output.predictors[0].data, S = res.output.predictors[1].data, R = res.output.random.data;
+      if (![T, S, R].every(a => a.length === x.length && a.every(Number.isFinite))) throw new Error('STR returned non-finite components');
+      return {
+        fit: { seasonal: S, trend: T, resid: R, weights: new Array(x.length).fill(1) },
+        info: { lambdas: res.input.lambdas.map(l => l.lambdas), cv_mse: res.optim_CV_MSE, seasonal_knots: nsk || P + 1 },
+      };
+    }
+
+    // Yearly stage: STL (seasonal_deg 1 / 0, STL_JUMPS) or STR, optionally on the series extended at both
+    // ends: a damped-trend ETS(A,Ad,N) of the seasonally adjusted values (first-pass seasonal removed) is
+    // forecast forward and backcast (forecast of the reversed series) for half the STL trend window, the
+    // first-pass seasonal is added back, the fit runs on the longer series and the extension is cut off.
+    // The extension uses the recent observations, not the first-pass trend, so it does not repeat that
+    // trend's end lag. If the extension cannot be built, the plain result is returned. If STR fails, STL is used.
+    async function fitYearly(x, opts, stl, tick) {
       const jumps = stlJumpsFor(opts.period);
       if (jumps) opts = Object.assign({}, opts, jumps);
-      const base = await fitStl(new STL(x, opts), tick);
-      if (!extend) return { fit: base, ext: { applied: false, pad: 0 } };
       const P = opts.period, n = x.length;
+      let method = stl.method === 'str' ? 'str' : 'stl', strInfo = null, fallback = null;
+      const fitOnce = async (arr) => {
+        if (method === 'str') { const r = await fitStrOnce(arr, P, stl); strInfo = r.info; return r.fit; }
+        return fitStl(new STL(arr, opts), tick);
+      };
+      let base;
+      try { base = await fitOnce(x); }
+      catch (e) {
+        if (method !== 'str') throw e;
+        fallback = `STR failed (${String((e && e.message) || e)}); STL used`;
+        console.warn('[RM engine]', fallback);
+        method = 'stl';
+        base = await fitOnce(x);
+      }
+      const yearly = () => ({ method, ...(method === 'stl' ? { seasonal_deg: opts.seasonal_deg ?? 1 } : {}),
+        ...(strInfo && method === 'str' ? { str: strInfo } : {}), ...(fallback ? { fallback } : {}) });
+      if (!stl.extend) return { fit: base, ext: { applied: false, pad: 0 }, yearly: yearly() };
       const pad = Math.min(Math.ceil(stlTrendLength(P, opts.seasonal || 7) / 2), n);
       try {
         const S = base.seasonal, sa = x.map((v, i) => v - S[i]);
@@ -1204,12 +1258,12 @@
         const bwd = Array.from(etsForecast(fB, pad)).reverse().map((v, k) => v + S[(((k - pad) % P) + P) % P]);
         const ext = bwd.concat(x, fwd);
         if (!ext.every(Number.isFinite)) throw new Error('extension is not finite');
-        const r = await fitStl(new STL(ext, opts), tick);
+        const r = await fitOnce(ext);
         const cut = (a) => a.slice(pad, pad + n);
         return { fit: { seasonal: cut(r.seasonal), trend: cut(r.trend), resid: cut(r.resid), weights: cut(r.weights) },
-                 ext: { applied: true, pad } };
+                 ext: { applied: true, pad }, yearly: yearly() };
       } catch (e) {
-        return { fit: base, ext: { applied: false, pad: 0, fallback: String((e && e.message) || e) } };
+        return { fit: base, ext: { applied: false, pad: 0, fallback: String((e && e.message) || e) }, yearly: yearly() };
       }
     }
 
@@ -1217,8 +1271,8 @@
       const g = boundedGrid(s.map(r => r.d), s.map(r => r.ly), 1, CFG.MAX_DAILY_GAP);
       if (g.result.some(Number.isNaN)) throw ValueError(`Daily grid still has gaps longer than ${CFG.MAX_DAILY_GAP} days`);
       const weekly = await fitStl(new STL(g.result, { period: 7, robust: true }), tick);
-      const yr = await fitStlYearly(weekly.trend.map((v, i) => v + weekly.resid[i]),
-        { period: 365, robust: true, seasonal_deg: stl.seasonal_deg }, stl.extend, tick);
+      const yr = await fitYearly(weekly.trend.map((v, i) => v + weekly.resid[i]),
+        { period: 365, robust: true, seasonal_deg: stl.seasonal_deg }, stl, tick);
       const yearly = yr.fit;
       const obs = [];
       g.observed.forEach((o, k) => { if (o) obs.push(k); });
@@ -1236,7 +1290,7 @@
       const labs = [...bins.keys()].sort((a, b) => a - b);
       return {
         comp, dow, method: 'daily_stl',
-        info: { gap_info: g.info, long_gap: false, annual_coverage_ok: true, median_polish_converged: null, donor: null, stl_extension: yr.ext },
+        info: { gap_info: g.info, long_gap: false, annual_coverage_ok: true, median_polish_converged: null, donor: null, stl_extension: yr.ext, yearly_fit: yr.yearly },
         profileDates: labs, profileValues: labs.map(l => groupMean(bins.get(l))),
       };
     }
@@ -1328,7 +1382,7 @@
       const longGap = g.result.some(Number.isNaN);
       const wk = longGap ? g.gridDays.map((t, k) => (Number.isNaN(g.result[k]) ? npInterp(t, g.vx, g.vy) : g.result[k])) : g.result;
       const n = wk.length;
-      let T, S, method, donor = null, coverageOk = false, stlExt = { applied: false, pad: 0 };
+      let T, S, method, donor = null, coverageOk = false, stlExt = { applied: false, pad: 0 }, yearlyFit = null;
       if (longGap) {
         T = rollingMean(wk, 13); S = new Array(n).fill(0); method = 'none';
       } else {
@@ -1336,8 +1390,8 @@
         const obsShare = g.observed.filter(Boolean).length / n;
         const yoyOk = !coverageOk && n >= 65 && n < 105 && obsShare >= CFG.MIN_OBSERVED_SHARE;
         if (coverageOk) {
-          const r52 = await fitStlYearly(wk, { period: 52, robust: true, seasonal_deg: stl.seasonal_deg }, stl.extend, tick);
-          T = r52.fit.trend; S = r52.fit.seasonal; method = 'stl52'; stlExt = r52.ext;
+          const r52 = await fitYearly(wk, { period: 52, robust: true, seasonal_deg: stl.seasonal_deg }, stl, tick);
+          T = r52.fit.trend; S = r52.fit.seasonal; method = 'stl52'; stlExt = r52.ext; yearlyFit = r52.yearly;
         } else if (yoyOk) {
           [T, S] = yoyOneCycle(wk); method = 'yoy_one_cycle';
         } else {
@@ -1359,7 +1413,7 @@
         comp, dow: dowMap, method,
         info: {
           gap_info: g.info, long_gap: longGap, annual_coverage_ok: coverageOk,
-          median_polish_converged: converged, median_polish_iterations: iterations, stl_extension: stlExt,
+          median_polish_converged: converged, median_polish_iterations: iterations, stl_extension: stlExt, yearly_fit: yearlyFit,
           donor: method === 'borrowed' && donor
             ? { source: donor.source, variance_explained: donor.gain, slope: donor.slope, overlap_weeks: donor.overlap_weeks }
             : null,
@@ -1667,8 +1721,9 @@
         decomp_method: info.decomp_method,
         // yearly STL stage settings; they only act when decomp_method is daily_stl or stl52
         stl_settings: {
-          seasonal_deg: ctx.stl.seasonal_deg, extend: ctx.stl.extend,
+          seasonal_deg: ctx.stl.seasonal_deg, extend: ctx.stl.extend, method: ctx.stl.method,
           used: info.decomp_method === 'daily_stl' || info.decomp_method === 'stl52',
+          yearly_fit: info.yearly_fit || null,           // { method: 'stl' | 'str', str: { lambdas, cv_mse }, fallback }
           extension: info.stl_extension || { applied: false, pad: 0 },
           jumps: info.decomp_method === 'daily_stl' ? STL_JUMPS.daily_365 : info.decomp_method === 'stl52' ? STL_JUMPS.weekly_52 : null,
         },
@@ -1757,7 +1812,11 @@
       const sdegIn = payload.seasonal_deg ?? 1;
       const seasonalDeg = Number(sdegIn);
       if (seasonalDeg !== 0 && seasonalDeg !== 1) throw ValueError(`seasonal_deg must be 0 or 1; got ${sdegIn}`);
-      const stl = Object.freeze({ seasonal_deg: seasonalDeg, extend: payload.stl_extend === true || payload.stl_extend === 'true' });
+      const methodIn = String(payload.seasonal_method ?? 'stl').trim().toLowerCase();
+      if (methodIn !== 'stl' && methodIn !== 'str') throw ValueError(`seasonal_method must be 'stl' or 'str'; got ${payload.seasonal_method}`);
+      if (methodIn === 'str') strLib();             // fail early with a clear message
+      const stl = Object.freeze({ seasonal_deg: seasonalDeg, extend: payload.stl_extend === true || payload.stl_extend === 'true',
+        method: methodIn, strWorkers: opts.strWorkers });
       const metric = detectMetric(valueCol, influencedCol);
       if (metric === 'alpha' && !(lambdaCol && infLambdaCol)) {
         throw ValueError("Alpha requires 'Lambda column' and 'Influenced Lambda column' (Lambda-weighted daily average).");
@@ -1839,7 +1898,7 @@
         backend_version: `${BACKEND_VERSION} (local JS ${ENGINE_VERSION})`,
         engine: `local-js ${ENGINE_VERSION}`,
         trend_models: ctx.holt,
-        stl_settings: { seasonal_deg: stl.seasonal_deg, extend: stl.extend, jumps: STL_JUMPS },
+        stl_settings: { seasonal_deg: stl.seasonal_deg, extend: stl.extend, method: stl.method, jumps: STL_JUMPS },
         generated_at: new Date().toISOString().slice(0, 19) + 'Z',
       });
     }
@@ -1940,9 +1999,10 @@
     return new Promise((r) => { rmYieldWaiting.push(r); rmYieldChannel.port2.postMessage(0); });
   }
 
-  function rmRunOnMainThread(payload, onProgress) {
+  // strWorkers: Web Workers stR.js may start for its cross-validation (0 = none; undefined = its own choice)
+  function rmRunOnMainThread(payload, onProgress, strWorkers = 0) {
     const engine = rmLocalStlEngine();
-    return engine.runStlYoy(payload, { onProgress, yieldFn: rmYield, sliceMs: 25 });
+    return engine.runStlYoy(payload, { onProgress, yieldFn: rmYield, sliceMs: 25, strWorkers });
   }
 
   // Rejects with err.rmWorkerStart = true if the worker never started (caller
@@ -1986,6 +2046,11 @@
   }
 
   async function runLocalJob(payload, { onProgress } = {}) {
+    // STR: stR.js lives on the page, not inside the engine worker → main thread; stR.js may use its own
+    // workers for the CV folds where the page allows them.
+    if (String(payload && payload.seasonal_method).toLowerCase() === 'str') {
+      return rmRunOnMainThread(payload, onProgress, (await rmWorkersAllowed()) ? undefined : 0);
+    }
     if (await rmWorkersAllowed()) {
       try {
         return await rmRunInWorker(payload, onProgress);
