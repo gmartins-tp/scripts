@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.45.2
+// @version      0.45.3
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -9127,7 +9127,7 @@ function renderTriage() {
   const PARQUET_SP_CONFIG = Object.freeze({
     enabled: true,
     siteUrl: 'https://tapnet.sharepoint.com/sites/GR',
-    folder: '/sites/GR/Shared Documents/Demand/teste',
+    folder: '/sites/GR/Shared Documents/Demand/zDatasets',
     codec: 'ZSTD',                           // 'ZSTD' or 'SNAPPY'
     zstdLevel: 9,                            // 1 (fast) … 19 (smallest)
   });
