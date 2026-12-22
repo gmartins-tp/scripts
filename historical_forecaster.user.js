@@ -11,7 +11,7 @@
 // @require      https://cdn.jsdelivr.net/npm/date-holidays@3/dist/umd.min.js
 // @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/stR.js?v=1.4.0
 // @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/rm-local-engine.js?v=1.4.0
-// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/rm-parquet-sp.js?v=1.0.0
+// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/rm-parquet-sp.js?v=1.1.0
 // @downloadURL  https://github.com/gmartins-tp/scripts/raw/refs/heads/main/historical_forecaster.user.js
 // @updateURL    https://github.com/gmartins-tp/scripts/raw/refs/heads/main/historical_forecaster.user.js
 // @noframes
