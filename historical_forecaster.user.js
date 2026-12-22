@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.42.0
+// @version      0.43.1
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,14 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.43.1 (Local)
+//  - Decomposition ⓘ texts rewritten in plain language for readers without a statistics background.
+//
+// 0.43.0 (Local)
+//  - Decomposition box: an ⓘ next to STL line 1, STL line 0, STR and End extension. Hover (or click to pin) shows
+//    what the method does, pros, cons and when to use it. The popup opens beside the box (under the box if the window
+//    is too narrow) and stays inside the window.
+//
 // 0.42.0 (Local)
 //  - Viewer header shows a small "ForecastIQ x.y.z available · Update" pill whenever a newer version is published,
 //    also after the page banner was closed with × (the page banner still snoozes for 8 h).
@@ -361,7 +369,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.42.0-local';
+  const UI_VERSION = '0.43.1-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1794,6 +1802,17 @@ function monthStartWeeks(isoYear) {
         .stl-model__status { padding: 4px 12px 2px; font-size: 11px; color: #64748b; }
         .stl-model__status:empty { display: none; }
         .stl-model__status--bad { color: #b3261e; }
+        /* ⓘ in the decomposition box: popup beside the box, not over the options */
+        .stl-model .stl-info { margin: 1px 0 0 2px; flex: none; }
+        .stl-model .stl-info::after { content: ''; position: absolute; left: 100%; top: -12px; width: 16px; height: 40px; }
+        .stl-model .stl-info__pop { left: calc(100% + 14px); right: auto; top: -12px; width: 380px; max-height: 80vh; overflow-y: auto; z-index: 90; box-sizing: border-box; }
+        .stl-model .stl-info--below::after { display: none; }
+        .stl-model .stl-info--below .stl-info__pop { right: auto; }
+        .stl-model .stl-info__pop p { margin: 0 0 6px; }
+        .stl-model .stl-info__pop ul { margin: 2px 0 8px; padding-left: 16px; }
+        .stl-model .stl-info__pop li { margin: 1px 0; }
+        .stl-model .stl-info__pop .stl-info__h { display: block; margin: 6px 0 1px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; color: #93c5fd; }
+        .stl-model .stl-info__pop .stl-info__t { display: block; font-size: 13px; font-weight: 700; color: #fff; margin-bottom: 4px; }
         .stl-banner { width: 100%; padding: 6px 10px; border-radius: 6px; font-size: 12px; }
         .stl-status {
           display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
@@ -2773,6 +2792,108 @@ function monthStartWeeks(isoYear) {
       { v: '0',   name: 'STL · line 0 (flat)', note: 'Weighted average of the years; recent changes go to the trend.' },
       { v: 'str', name: 'STR (AutoSTR)', note: 'Trend and pattern fitted together by regression; smoothness chosen by cross-validation. Slower.' },
     ];
+    // ⓘ texts for the decomposition box (STL runs on the two yearly stages: daily period 365, weekly period 52)
+    const infoBlock = (title, what, pros, cons, use) =>
+      `<span class="stl-info__t">${title}</span><p>${what}</p>` +
+      `<span class="stl-info__h">✓ Advantages</span><ul>${pros.map(x => `<li>${x}</li>`).join('')}</ul>` +
+      `<span class="stl-info__h">✗ Disadvantages</span><ul>${cons.map(x => `<li>${x}</li>`).join('')}</ul>` +
+      `<span class="stl-info__h">→ Use it when</span><ul>${use.map(x => `<li>${x}</li>`).join('')}</ul>`;
+    // Written for readers without a statistics background: no jargon, everyday examples.
+    const STL_INFO = {
+      '1': infoBlock('STL · line 1 (default)',
+        'The tool splits each history into three parts: the <b>trend</b> (is demand growing or falling overall?), ' +
+        'the <b>yearly pattern</b> (the usual ups and downs: summer peak, quiet winter) and the <b>leftovers</b> ' +
+        '(anything the first two don’t explain). With this option the yearly pattern is <b>allowed to change a little each year</b>, ' +
+        'following the most recent years.',
+        ['If the season is changing (for example the summer peak now starts earlier, or a route became more seasonal), it keeps up.',
+         'Stays closest to what happened in recent years.',
+         'Quick to run, and the most common way to do this.'],
+        ['With only 2–3 years of history it can “learn” a one-off event (a strike, a disruption, a big event) as if it ' +
+           'happens every year.',
+         'Part of a real rise or drop in demand can be mistaken for a change in the season.',
+         'The trend over the last few weeks is the least certain part (see End extension).'],
+        ['There are 3 or more years of history.',
+         'You believe the shape of the year is really changing.',
+         'You just want a good first look. That is why it is the default.']),
+      '0': infoBlock('STL · line 0 (flat)',
+        'Same idea: trend, yearly pattern and leftovers. But here the yearly pattern is <b>an average of the past years</b>, ' +
+        'so it stays <b>steady</b>. Anything that is different this year shows up in the <b>trend</b> (if it lasts) ' +
+        'or in the <b>leftovers</b> (if it was a one-off).',
+        ['Safer when there are only a few years of history, or for small routes where numbers jump around a lot.',
+         'A one-off event is not copied into next year’s season; it stays visible as a leftover, so it is easy to spot.',
+         'A real rise or drop in demand shows clearly in the trend, which makes it easier to judge whether an influence ' +
+           'follows a real change.'],
+        ['If the season really is changing, it is slow to notice; the change shows up as leftovers that repeat every year.',
+         'Leftovers are bigger than with line 1.',
+         'Can play down recent changes in the season.'],
+        ['History is short (2–3 years) or the numbers are small and jumpy.',
+         'The route has the same seasonal shape every year.',
+         'To double-check line 1: if both look alike, you can trust the yearly pattern; if they look very different, ' +
+           'the season is changing or one-off events are distorting it.']),
+      'str': infoBlock('STR (AutoSTR)',
+        'A <b>different method</b> for the same split into trend, yearly pattern and leftovers. ' +
+        'Instead of you choosing how flexible the pattern is (line 1 or line 0), it <b>tests several options on the history ' +
+        'and picks the one that predicts best</b>. Trend and pattern are worked out together in one go.',
+        ['No choice to make: the data decides how much the trend and the season may change.',
+         'Trend and season are worked out at the same time, so they are less likely to “steal” movement from each other.',
+         'Already handles the start and end of the history well, so End extension is not needed.',
+         'A second, independent opinion to compare with STL.'],
+        ['Much slower than STL.',
+         'With short or very jumpy history its automatic choice can be poor: a trend that is too stiff or too wobbly.',
+         'If it fails on a series, that series falls back to STL, so one result can mix both methods.',
+         'Harder to explain to others than STL.'],
+        ['Line 1 and line 0 give very different pictures and you don’t know which to trust.',
+         'You want a second opinion on an important market and don’t mind waiting.']),
+      ext: infoBlock('End extension (STL only)',
+        'The most recent weeks are the hardest part to read: there is history before them but nothing after them yet. ' +
+        'This option <b>adds a short, careful estimate of what comes next</b> (and of what came before the start), ' +
+        'runs the split, and then <b>throws the estimate away</b>. It only helps the edges of the history look right.',
+        ['The trend reacts sooner to recent changes in demand, which matters most for upcoming departures.',
+         'Less wobble at the start and end of the trend.'],
+        ['The last weeks of the trend now depend partly on that temporary estimate.',
+         'When demand grows steadily, it can make the end of the trend look slightly flatter than it is.',
+         'Each setting is a separate run (and is saved separately).'],
+        ['Demand changed in the last few months and you want the trend to show it now.',
+         'You are reviewing influences on departures in the near future.',
+         'Not used with STR.']),
+    };
+    // ⓘ beside the box; under the box when the window is too narrow; always kept inside the window
+    function modelInfo(key, label) {
+      const w = makeInfo(STL_INFO[key], { span: true, label });
+      const pop = w.querySelector('.stl-info__pop');
+      const place = () => {
+        const win = hostWin();
+        pop.style.top = pop.style.left = pop.style.width = pop.style.maxHeight = '';
+        const r = w.getBoundingClientRect();
+        const below = win.innerWidth - r.right < 410;
+        w.classList.toggle('stl-info--below', below);
+        if (below) {   // under the whole box, so it does not cover the other options
+          const box = (w.closest('.stl-model__pop') || w).getBoundingClientRect();
+          const width = Math.min(380, win.innerWidth - 16);
+          const left = Math.min(Math.max(box.left, 8), win.innerWidth - 8 - width);
+          pop.style.width = `${width}px`;
+          pop.style.left = `${left - r.left}px`;
+          pop.style.top = `${box.bottom - r.top + 6}px`;
+        }
+        win.requestAnimationFrame(() => {
+          const p = pop.getBoundingClientRect();
+          if (!p.height) return;
+          const over = p.bottom - (win.innerHeight - 8);
+          if (over <= 0) return;
+          // under the box: scroll inside the popup rather than covering the options (if at least 220px are left)
+          if (below && win.innerHeight - 8 - p.top >= 220) { pop.style.maxHeight = `${win.innerHeight - 8 - p.top}px`; return; }
+          pop.style.top = `${Math.max(parseFloat(win.getComputedStyle(pop).top) - over, -(r.top - 8))}px`;
+        });
+      };
+      w.addEventListener('mouseenter', place);
+      w.addEventListener('focusin', place);
+      w.firstChild.addEventListener('click', place);
+      w.firstChild.tabIndex = 0;
+      w.firstChild.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); w.firstChild.click(); }
+      });
+      return w;
+    }
     const stlShort = o => (o.seasonal_method === 'str' ? 'STR' : `STL · line ${o.seasonal_deg}${o.stl_extend ? ' + ext' : ''}`);
     let recalcBusy = false;
     let modelFailed = false;
@@ -2804,7 +2925,7 @@ function monthStartWeeks(isoYear) {
         const txt = mk('span', 'stl-model__txt');
         txt.append(mk('span', 'stl-model__name', o.name), mk('span', 'stl-model__note', o.note));
         const tag = mk('span', 'stl-model__tag');
-        row.append(r, txt, tag);
+        row.append(r, txt, tag, modelInfo(o.v, `About ${o.name}`));
         pop.appendChild(row);
         const off = o.v === 'str' && !!strBlock;
         if (off) { r.disabled = true; row.classList.add('stl-model__opt--off'); row.title = `STR unavailable: ${strBlock}`; }
@@ -2816,9 +2937,9 @@ function monthStartWeeks(isoYear) {
       const ext = mk('input');
       ext.type = 'checkbox';
       ext.checked = resultStl.stl_extend;
-      extLab.append(ext, mk('span', null, 'End extension (STL only)'));
-      extLab.title = 'Before the yearly STL, extend both ends with a damped-trend forecast, then cut it off.\n' +
-        'Makes the end of the trend react faster; with steady growth it can flatten the end slightly. Not used with STR.';
+      const extTxt = mk('span', null, 'End extension (STL only)');
+      extTxt.style.flex = '1';
+      extLab.append(ext, extTxt, modelInfo('ext', 'About End extension'));
       ext.addEventListener('change', () => modelSync());
       pop.appendChild(extLab);
       const foot = mk('div', 'stl-model__foot');
