@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.44.1
+// @version      0.44.3
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,15 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.44.3 (Local)
+//  - Decomposition box: choosing a method or End extension that is already cached shows it at once (no "Open cached"
+//    button). The button only appears as "Run" when the choice has not been run yet. The box stays open after the
+//    switch, so you can click through the cached methods.
+//
+// 0.44.2 (Local)
+//  - Changing the decomposition (Run or Open cached) keeps Analysis type, DCP, Departure time and Expand: the new
+//    result opens on the same series. A choice that does not exist in the new result falls back to the default.
+//
 // 0.44.1 (Local)
 //  - Update check also runs when the viewer opens (at most every UPDATE_CHECK_VIEWER_MS = 5 min), and the update pill
 //    is redrawn when the check finishes (before: only the page-load check, max every 30 min, and the pill could miss it).
@@ -384,7 +393,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.44.1-local';
+  const UI_VERSION = '0.44.3-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -2944,6 +2953,7 @@ function monthStartWeeks(isoYear) {
     let recalcBusy = false;
     let modelFailed = false;
     let modelSync = () => {};
+    let modelIsOpen = () => false;
     function renderModelControl() {
       const slot = modalEl.querySelector('#stl-model-slot');
       if (!slot) return;
@@ -2976,7 +2986,7 @@ function monthStartWeeks(isoYear) {
         const off = o.v === 'str' && !!strBlock;
         if (off) { r.disabled = true; row.classList.add('stl-model__opt--off'); row.title = `STR unavailable: ${strBlock}`; }
         radios[o.v] = { r, tag, off };
-        r.addEventListener('change', () => modelSync());
+        r.addEventListener('change', () => onChoice());
       });
       (radios[stlSelValue(resultStl)] || radios['1']).r.checked = true;
       const extLab = mk('label', 'stl-model__ext');
@@ -2986,7 +2996,7 @@ function monthStartWeeks(isoYear) {
       const extTxt = mk('span', null, 'End extension (STL only)');
       extTxt.style.flex = '1';
       extLab.append(ext, extTxt, modelInfo('ext', 'About End extension'));
-      ext.addEventListener('change', () => modelSync());
+      ext.addEventListener('change', () => onChoice());
       pop.appendChild(extLab);
       // Compare methods: band of all settings on the Time Series chart
       const cmpHead = mk('div', 'stl-model__head stl-model__head--sub', 'Compare methods');
@@ -3034,7 +3044,7 @@ function monthStartWeeks(isoYear) {
         const same = inUse(s), hit = !same && cachedS(s);
         if (recalcBusy) { act.textContent = 'Running…'; act.disabled = true; }
         else if (same) { act.textContent = 'In use'; act.disabled = true; }
-        else if (hit) { act.textContent = '↺ Open cached'; act.disabled = false; }
+        else if (hit) { act.textContent = 'Opening…'; act.disabled = true; }   // cached: opened at once by onChoice()
         else { act.textContent = '⟳ Run (Alpha + Lambda, a few minutes)'; act.disabled = !!blocker; }
         act.title = !same && !hit && blocker ? blocker : '';
         act.classList.toggle('stl-model__act--go', !act.disabled);
@@ -3053,6 +3063,13 @@ function monthStartWeeks(isoYear) {
       // open / close like the Time Series ⚙ box; an unapplied choice is dropped on close
       const onDown = e => { if (!wrap.contains(e.target)) close(); };
       const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+      // A cached choice is shown at once; a choice not run yet waits for the Run button
+      function onChoice() {
+        modelSync();
+        const s = selected();
+        if (recalcBusy || inUse(s) || !cachedS(s)) return;
+        recalcStl(s, status, { cacheOnly: true });
+      }
       function close() {
         wrap.classList.remove('stl-model--open');
         btn.setAttribute('aria-expanded', 'false');
@@ -3063,19 +3080,24 @@ function monthStartWeeks(isoYear) {
           modelSync();
         }
       }
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        if (wrap.classList.contains('stl-model--open')) { close(); return; }
+      function open() {
         wrap.classList.add('stl-model--open');
         btn.setAttribute('aria-expanded', 'true');
         modelSync();
         doc().addEventListener('mousedown', onDown, true);
         doc().addEventListener('keydown', onKey, true);
+      }
+      modelIsOpen = () => wrap.classList.contains('stl-model--open');
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (wrap.classList.contains('stl-model--open')) { close(); return; }
+        open();
       });
       act.addEventListener('click', () => recalcStl(selected(), status));
       cmpRun.addEventListener('click', () => runMissing(status));
       btn.setAttribute('aria-expanded', 'false');
       modelSync();
+      if (opts.view?.modelOpen) open();   // reopened after a switch from the box: keep the box open
     }
     // Runs one decomposition setting (Alpha + Lambda) on the kept rows and caches it. Returns the new result.
     async function runSetting(settings, onText) {
@@ -3103,7 +3125,10 @@ function monthStartWeeks(isoYear) {
       document.querySelectorAll('.rm-ai-btn--seasonality').forEach(updateCacheBadge);
       return next;
     }
-    async function recalcStl(settings, status) {
+    // Selection to carry over when the viewer reopens with another decomposition
+    const currentView = () => ({ type: analysisType, dcp: elDcp.value, dep: elDep.value, expand: expandMode, modelOpen: modelIsOpen() });
+    // cacheOnly: open the cached result, never start a run (used when a choice is clicked)
+    async function recalcStl(settings, status, { cacheOnly = false } = {}) {
       if (recalcBusy) return;
       // Each setting has its own cache entry: switching and back opens it instead of running again
       const key = analysisJson?.cacheBase ? analysisJson.cacheBase + stlSuffix(settings) : null;
@@ -3111,11 +3136,13 @@ function monthStartWeeks(isoYear) {
         const hit = await getCached(key);
         if (hit) {
           try { unsafeWindow.proshack.lastStlYoy = hit; } catch (e) { /* page object not available */ }
+          const view = currentView();
           dispose();
-          showStlModal(hit, { fromCache: true });
+          showStlModal(hit, { fromCache: true, view });
           return;
         }
       }
+      if (cacheOnly) { modelSync(); return; }   // cache entry expired meanwhile: the box now offers Run
       if (!analysisJson?.engineInput?.rows?.length) return;
       recalcBusy = true; modelFailed = false; modelSync();
       status.className = 'stl-model__status';
@@ -3124,8 +3151,9 @@ function monthStartWeeks(isoYear) {
         saveStlSettings(settings);   // only used when STL_REMEMBER_CHOICE is true
         try { unsafeWindow.proshack.lastStlYoy = next; } catch (e) { /* page object not available */ }
         recalcBusy = false;
+        const view = currentView();
         dispose();
-        showStlModal(next, { fromCache: false });
+        showStlModal(next, { fromCache: false, view });
       } catch (e) {
         console.error('[RM AI] STL recalculation failed', e);
         recalcBusy = false;
@@ -8677,6 +8705,18 @@ function renderTriage() {
         .catch(e => console.warn('[RM AI] update check failed', e));
     } catch (e) { /* update check not available */ }
     renderModelControl();
+    // Reopened after a decomposition change: same Analysis type, DCP, Departure time and Expand (if they exist here)
+    if (opts.view) {
+      const v = opts.view;
+      const has = (sel, val) => !!sel && val != null && [...sel.options].some(o => o.value === String(val));
+      const typeHasData = t => Object.keys(t === 'alpha' ? byDcpAlpha : byDcpLambda).length > 0;
+      if (elType && (v.type === 'alpha' || v.type === 'lambda') && has(elType, v.type) && typeHasData(v.type)) {
+        analysisType = v.type; elType.value = v.type;
+      }
+      if (has(elDcp, v.dcp)) elDcp.value = String(v.dcp);
+      if (has(elDep, v.dep)) elDep.value = String(v.dep);
+      if (has(elExpand, v.expand)) setExpand(v.expand);
+    }
     applyTabControls('time-series');
     watchSize();
     updateAll();
