@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.44.0
+// @version      0.44.1
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,11 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.44.1 (Local)
+//  - Update check also runs when the viewer opens (at most every UPDATE_CHECK_VIEWER_MS = 5 min), and the update pill
+//    is redrawn when the check finishes (before: only the page-load check, max every 30 min, and the pill could miss it).
+//  - Console line after every check: what version.json / the script header said, so a stale version.json is easy to spot.
+//
 // 0.44.0 (Local)
 //  - Decomposition box › "Compare methods": the five settings (STL line 1 / line 1 + ext / line 0 / line 0 + ext / STR)
 //    drawn together on the Time Series chart as a green band (lowest → highest trend) and a dotted median trend.
@@ -379,7 +384,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.44.0-local';
+  const UI_VERSION = '0.44.1-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -8665,6 +8670,12 @@ function renderTriage() {
 
     renderMeta();
     renderUpdatePill();
+    // Fresh check when the viewer opens (max every 5 min); redraw the pill when it is done
+    try {
+      checkForUpdate(false, UPDATE_CHECK_VIEWER_MS)
+        .then(() => { if (modalEl.isConnected) renderUpdatePill(); })
+        .catch(e => console.warn('[RM AI] update check failed', e));
+    } catch (e) { /* update check not available */ }
     renderModelControl();
     applyTabControls('time-series');
     watchSize();
@@ -9765,7 +9776,8 @@ function renderTriage() {
   // Network errors keep the last saved answer.
   const UPDATE_SCRIPT_URL = 'https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/historical_forecaster.user.js';
   const UPDATE_VERSION_URL = 'https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/version.json';
-  const UPDATE_CHECK_EVERY_MS = 30 * 60 * 1000;      // 30 min
+  const UPDATE_CHECK_EVERY_MS = 30 * 60 * 1000;      // 30 min (page load)
+  const UPDATE_CHECK_VIEWER_MS = 5 * 60 * 1000;      // 5 min (viewer opened)
   const UPDATE_SNOOZE_MS = 8 * 60 * 60 * 1000;       // × on the banner hides that version for 8 h
   const UPDATE_OFFLINE_GRACE_DAYS = 7;               // 0 = never block because GitHub cannot be reached
   const UPDATE_STATE_KEY = 'hf_update_state';        // { checkedAt, okAt, firstTryAt, remote, min, message, dismissed, dismissedAt }
@@ -9853,14 +9865,14 @@ function renderTriage() {
     (document.body || document.documentElement).appendChild(bar);
   }
   // force: ignore the 30-min throttle and the snooze (menu command); returns a short status text
-  async function checkForUpdate(force = false) {
+  async function checkForUpdate(force = false, maxAgeMs = UPDATE_CHECK_EVERY_MS) {
     const cur = installedVersion();
     const now = Date.now();
     let s = readUpdateState();
     // A time in the future (clock moved back) counts as "never"
     const past = v => (Number.isFinite(v) && v <= now ? v : null);
     s = { ...s, checkedAt: past(s.checkedAt), okAt: past(s.okAt), dismissedAt: past(s.dismissedAt), firstTryAt: past(s.firstTryAt) ?? now };
-    if (force || !s.checkedAt || now - s.checkedAt > UPDATE_CHECK_EVERY_MS) {
+    if (force || !s.checkedAt || now - s.checkedAt > maxAgeMs) {
       const next = { ...s, checkedAt: now };
       let ok = false, reached = false;
       const vj = await gmText(UPDATE_VERSION_URL);
@@ -9884,6 +9896,8 @@ function renderTriage() {
         if (latest) { next.remote = latest; ok = true; }
       }
       if (ok) next.okAt = now;
+      console.info(`[RM AI] update check: installed ${cur}, published ${latest || '?'} ` +
+        `(from ${fromJson && verNorm(JSON.parse(vj.text || '{}').latest) ? 'engine/version.json "latest"' : 'script header'}; HTTP ${vj.status})`);
       if (!reached) next.checkedAt = s.checkedAt || 0;                                // offline: retry on the next load
       writeUpdateState(next);
       s = next;
