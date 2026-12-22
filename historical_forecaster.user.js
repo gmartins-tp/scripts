@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.40.0
-// @description  Validate System Forecasts (Alpha + Lambda) with the STL/YoY engine running locally in the browser (no external server)
+// @version      0.41.1
+// @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/alasql/4.23.5/alasql.min.js
@@ -31,7 +31,16 @@
 // @connect raw.githubusercontent.com
 // ==/UserScript==
 
-// ─── STL / YoY Visualiser ───────────────────────────────────────────────────
+// ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.41.1 (Local)
+//  - @name back to "Historical Forecast - AI Starter": the script manager identifies an installed script by @name +
+//    @namespace, so a new @name could install a second copy instead of updating. Everything users see stays ForecastIQ.
+//    Do not change @name or @namespace.
+//
+// 0.41.0 (Local)
+//  - Renamed to "ForecastIQ: statistical seasonality & influence review" (@name, button, viewer title, notices,
+//    update banner). @namespace, file URLs and storage keys unchanged, so settings and cache carry over.
+//
 // 0.40.0 (Local)
 //  - Decomposition moved from the header to an options box at the left of the controls bar (visible on every tab):
 //    STL line 1 / STL line 0 / STR + End extension (STL only), each marked "in use", "✓ cached" or "— not run";
@@ -348,7 +357,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.40.0-local';
+  const UI_VERSION = '0.41.1-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1506,6 +1515,7 @@ function monthStartWeeks(isoYear) {
           background: #f8fafc;
         }
         .stl-modal__title { font-size: 16px; font-weight: 600; color: #1e293b; margin: 0; }
+        .stl-modal__subtitle { margin-left: 8px; font-size: 13px; font-weight: 400; color: #64748b; }
         .stl-modal__close {
           background: #e2e8f0; border: none; border-radius: 6px;
           width: 32px; height: 32px; font-size: 18px; cursor: pointer;
@@ -2182,7 +2192,7 @@ function monthStartWeeks(isoYear) {
     overlay.innerHTML = `
       <div class="stl-modal">
         <div class="stl-modal__header">
-          <h3 class="stl-modal__title">Seasonality YoY Analysis Viewer</h3>
+          <h3 class="stl-modal__title">ForecastIQ <span class="stl-modal__subtitle">statistical seasonality &amp; influence review</span></h3>
           <div style="display:flex; gap:6px;">
             <button class="stl-modal__close stl-modal__popout" title="Open in separate window">⧉</button>
             <button class="stl-modal__close stl-modal__x" title="Close">×</button>
@@ -8289,7 +8299,7 @@ function renderTriage() {
     return {
       start() {
         t0 = Date.now();
-        noticeId = rmNotice.show({ title: 'AI Seasonality Validation', closable: false });
+        noticeId = rmNotice.show({ title: 'ForecastIQ', closable: false });
         render();
         timer = setInterval(render, 1000);
       },
@@ -9265,7 +9275,7 @@ function renderTriage() {
     return { activeOD, filters, baseKey, cacheKey: baseKey + stlSuffix(stlSettings()) };
   }
 
-  const BTN_LABEL = 'AI Seasonality Validation';
+  const BTN_LABEL = 'ForecastIQ';
 
   function updateCacheBadge(btn) {
     if (!btn || btn.classList.contains('rm-ai-btn--loading')) return;
@@ -9345,10 +9355,10 @@ function renderTriage() {
       'box-shadow:0 6px 20px rgba(0,0,0,.25)';
     const txt = document.createElement('span');
     txt.textContent =
-      mode === 'min' ? `Historical Forecast AI ${cur} is no longer supported (minimum ${min}). Update to ${remote} or newer; the AI button is disabled until then.`
-      : mode === 'offline' ? `Historical Forecast AI could not check for updates since ${fmtDay(since)} (GitHub not reachable). ` +
-                             'The AI button is disabled until a check succeeds: check your connection, then use "Check for updates now" in the script menu or reload.'
-      : `Historical Forecast AI ${remote} is available (you have ${cur}).`;
+      mode === 'min' ? `ForecastIQ ${cur} is no longer supported (minimum ${min}). Update to ${remote} or newer; the ForecastIQ button is disabled until then.`
+      : mode === 'offline' ? `ForecastIQ could not check for updates since ${fmtDay(since)} (GitHub not reachable). ` +
+                             'The ForecastIQ button is disabled until a check succeeds: check your connection, then use "Check for updates now" in the script menu or reload.'
+      : `ForecastIQ ${remote} is available (you have ${cur}).`;
     if (message && mode !== 'offline') { txt.appendChild(document.createElement('br')); txt.appendChild(document.createTextNode(message)); }
     bar.appendChild(txt);
     if (mode !== 'offline') {
@@ -9480,7 +9490,7 @@ function renderTriage() {
       if (on) els.fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
       if (sub != null) els.sub.textContent = sub;
     }
-    function show({ title = 'AI Seasonality Validation', message = '', kind = 'info',
+    function show({ title = 'ForecastIQ', message = '', kind = 'info',
                     progress = null, sub = '', closable = true, autoCloseMs = 0 } = {}) {
       injectStyles();
       if (!root || !root.isConnected) build();
