@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.43.1
+// @version      0.44.0
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,16 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.44.0 (Local)
+//  - Decomposition box › "Compare methods": the five settings (STL line 1 / line 1 + ext / line 0 / line 0 + ext / STR)
+//    drawn together on the Time Series chart as a green band (lowest → highest trend) and a dotted median trend.
+//    Uses the results already cached today; "Run missing" runs the others one after the other (each cached on its own).
+//  - Agreement chip next to "Avg Influence": spread of the method trends over the last AGREE_WINDOW_DAYS of history,
+//    divided by max(median trend level, IQR of the last year's actuals); P75 of that → green < AGREE_GREEN ≤ amber ≤
+//    AGREE_RED < red. Needs AGREE_MIN_METHODS methods; < 2 years of history → green capped at amber. Names the method
+//    that causes most of the spread, and compares the influence with the spread (clear / borderline / unclear).
+//  - Choice kept across reloads (Time Series options storage). Weekly Seasonality band: not yet.
+//
 // 0.43.1 (Local)
 //  - Decomposition ⓘ texts rewritten in plain language for readers without a statistics background.
 //
@@ -369,7 +379,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.43.1-local';
+  const UI_VERSION = '0.44.0-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1802,6 +1812,22 @@ function monthStartWeeks(isoYear) {
         .stl-model__status { padding: 4px 12px 2px; font-size: 11px; color: #64748b; }
         .stl-model__status:empty { display: none; }
         .stl-model__status--bad { color: #b3261e; }
+        .stl-model__head--sub { margin-top: 6px; border-top: 1px solid #f1f5f9; padding-top: 8px; }
+        .stl-model__cmprun { padding: 2px 12px 6px 33px; }
+        .stl-control .stl-model__cmprun .stl-model__act { font-weight: 500; font-size: 12px; text-align: left; white-space: normal; }
+        .stl-agree {
+          display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; padding: 1px 4px 1px 8px; border-radius: 3px;
+          font-size: 11px; font-weight: 600; background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; cursor: help;
+        }
+        .stl-agree .stl-info { margin-left: 0; }
+        .stl-agree__dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; flex: none; }
+        .stl-agree--ok { background: #dcfce7; border-color: #bbf7d0; color: #166534; }
+        .stl-agree--ok .stl-agree__dot { background: #16a34a; }
+        .stl-agree--mid { background: #fef3c7; border-color: #fde68a; color: #92400e; }
+        .stl-agree--mid .stl-agree__dot { background: #d97706; }
+        .stl-agree--bad { background: #fee2e2; border-color: #fecaca; color: #991b1b; }
+        .stl-agree--bad .stl-agree__dot { background: #dc2626; }
+        .stl-agree--na { font-weight: 500; color: #64748b; }
         /* ⓘ in the decomposition box: popup beside the box, not over the options */
         .stl-model .stl-info { margin: 1px 0 0 2px; flex: none; }
         .stl-model .stl-info::after { content: ''; position: absolute; left: 100%; top: -12px; width: 16px; height: 40px; }
@@ -2500,7 +2526,7 @@ function monthStartWeeks(isoYear) {
     // Key does not start with 'stl_', so the old-cache cleanup never removes it.
     const TS_OPTS_KEY = 'hf_ts_options';
     const tsOpts = (() => {
-      const def = { weightedAlpha: true, showYoy: true, showHolidays: true };
+      const def = { weightedAlpha: true, showYoy: true, showHolidays: true, compareMethods: false };
       try {
         const v = typeof GM_getValue === 'function' ? GM_getValue(TS_OPTS_KEY, null) : null;
         const o = typeof v === 'string' ? JSON.parse(v) : v;
@@ -2509,7 +2535,7 @@ function monthStartWeeks(isoYear) {
       return def;
     })();
     const saveTsOpts = () => {
-      const o = { weightedAlpha, showYoy, showHolidays };
+      const o = { weightedAlpha, showYoy, showHolidays, compareMethods: cmpOn };
       try { if (typeof GM_setValue === 'function') GM_setValue(TS_OPTS_KEY, JSON.stringify(o)); }
       catch (e) { console.warn('[RM AI] could not save Time Series options', e); }
     };
@@ -2733,6 +2759,9 @@ function monthStartWeeks(isoYear) {
     const elCmp = mk('span', 'stl-cmp');
     elCmp.style.display = 'none';
     tsTitle.insertBefore(elCmp, dowBar);
+    const elAgree = mk('span', 'stl-agree');   // Compare methods: agreement chip (single-series view)
+    elAgree.style.display = 'none';
+    tsTitle.insertBefore(elAgree, dowBar);
     function renderCmpChip() {
       elCmp.innerHTML = '';
       if (!compareWith) { elCmp.style.display = 'none'; return; }
@@ -2844,6 +2873,18 @@ function monthStartWeeks(isoYear) {
          'Harder to explain to others than STL.'],
         ['Line 1 and line 0 give very different pictures and you don’t know which to trust.',
          'You want a second opinion on an important market and don’t mind waiting.']),
+      cmp: '<span class="stl-info__t">Compare methods</span>' +
+        '<p>Draws <b>all five ways of splitting the history</b> together on the Time Series chart: a <b>green shaded area</b> ' +
+        'from the lowest to the highest trend, and a <b>dotted line</b> in the middle.</p>' +
+        '<p>A label next to “Avg Influence” says whether the methods <b>agree</b>, <b>partly agree</b> or <b>disagree</b>, and ' +
+        'whether the influence is bigger than that disagreement.</p>' +
+        '<span class="stl-info__h">Why it helps</span><ul>' +
+        '<li>If every method shows the same trend, you can trust it.</li>' +
+        '<li>If they don’t, the data is not clear enough, and that is useful to know before judging an influence.</li></ul>' +
+        '<span class="stl-info__h">How</span><ul>' +
+        '<li>Uses the methods already run today. <b>Run missing</b> runs the rest, one after the other (a few minutes each, STR longer). ' +
+        'You can keep working meanwhile.</li>' +
+        `<li>Needs at least ${AGREE_MIN_METHODS} of the 5 methods.</li></ul>`,
       ext: infoBlock('End extension (STL only)',
         'The most recent weeks are the hardest part to read: there is history before them but nothing after them yet. ' +
         'This option <b>adds a short, careful estimate of what comes next</b> (and of what came before the start), ' +
@@ -2942,6 +2983,22 @@ function monthStartWeeks(isoYear) {
       extLab.append(ext, extTxt, modelInfo('ext', 'About End extension'));
       ext.addEventListener('change', () => modelSync());
       pop.appendChild(extLab);
+      // Compare methods: band of all settings on the Time Series chart
+      const cmpHead = mk('div', 'stl-model__head stl-model__head--sub', 'Compare methods');
+      const cmpLab = mk('label', 'stl-model__ext');
+      const cmpChk = mk('input');
+      cmpChk.type = 'checkbox';
+      cmpChk.checked = cmpOn;
+      const cmpTxt = mk('span', 'stl-model__txt');
+      const cmpNote = mk('span', 'stl-model__note');
+      cmpTxt.append(mk('span', null, 'Show all methods on the Time Series chart'), cmpNote);
+      cmpLab.append(cmpChk, cmpTxt, modelInfo('cmp', 'About Compare methods'));
+      cmpChk.addEventListener('change', () => { setCompare(cmpChk.checked); modelSync(); });
+      const cmpRunRow = mk('div', 'stl-model__cmprun');
+      const cmpRun = mk('button', 'stl-model__act');
+      cmpRun.type = 'button';
+      cmpRunRow.appendChild(cmpRun);
+      pop.append(cmpHead, cmpLab, cmpRunRow);
       const foot = mk('div', 'stl-model__foot');
       const act = mk('button', 'stl-model__act');
       act.type = 'button';
@@ -2976,6 +3033,15 @@ function monthStartWeeks(isoYear) {
         else { act.textContent = '⟳ Run (Alpha + Lambda, a few minutes)'; act.disabled = !!blocker; }
         act.title = !same && !hit && blocker ? blocker : '';
         act.classList.toggle('stl-model__act--go', !act.disabled);
+        const ready = cmpReady(), missing = cmpMissing();
+        cmpNote.textContent = `${ready.length} of ${CMP_METHODS.length} ready: ${ready.map(stlShort).join(', ') || 'none'}` +
+          (strBlock && !ready.some(s => s.seasonal_method === 'str') ? ' · STR unavailable' : '');
+        cmpRun.textContent = recalcBusy ? 'Running…' : missing.length
+          ? `⟳ Run missing (${missing.length}: ${missing.map(stlShort).join(', ')})` : 'All methods ready';
+        cmpRun.disabled = recalcBusy || !missing.length || !!blocker;
+        cmpRun.title = missing.length && blocker ? blocker : 'Runs each missing method one after the other (Alpha + Lambda each); a few minutes per method, STR longer';
+        cmpRun.classList.toggle('stl-model__act--go', !cmpRun.disabled);
+        cmpChk.disabled = !!blocker && ready.length < 2;
         dot.className = 'stl-model__dot' + (recalcBusy ? ' stl-model__dot--busy' : modelFailed ? ' stl-model__dot--bad' : '');
         btn.title = `Decomposition: ${stlLabel(resultStl)}${recalcBusy ? ' · running…' : modelFailed ? ' · last run failed' : ''}`;
       };
@@ -3002,8 +3068,35 @@ function monthStartWeeks(isoYear) {
         doc().addEventListener('keydown', onKey, true);
       });
       act.addEventListener('click', () => recalcStl(selected(), status));
+      cmpRun.addEventListener('click', () => runMissing(status));
       btn.setAttribute('aria-expanded', 'false');
       modelSync();
+    }
+    // Runs one decomposition setting (Alpha + Lambda) on the kept rows and caches it. Returns the new result.
+    async function runSetting(settings, onText) {
+      const ei = analysisJson?.engineInput;
+      if (!ei?.rows?.length) throw new Error('this result has no raw data (older format). Run the analysis again first.');
+      const key = analysisJson?.cacheBase ? analysisJson.cacheBase + stlSuffix(settings) : null;
+      const payload = { ...ei.payload, ...settings };
+      const types = hasBothTypes ? ['alpha', 'lambda'] : ['lambda'];
+      const prog = {};
+      const show = () => onText(types.map(t => `${t === 'alpha' ? 'Alpha' : 'Lambda'} ${prog[t] || 'starting'}`).join(' · '));
+      show();
+      const settled = await Promise.allSettled(types.map(t =>
+        runLocalJob({ ...payload, ...ENGINE_VALUE_COLS[t], rows: ei.rows.map(r => ({ ...r })) },   // copies: kept rows never change
+          { onProgress: p => { prog[t] = `${p.done}/${p.total}`; show(); } })));
+      const next = { ...analysisJson, errors: {}, engineInput: { rows: ei.rows, payload } };
+      settled.forEach((r, i) => {
+        const t = types[i];
+        if (r.status === 'fulfilled' && r.value && r.value.by_dcp) { next[t] = r.value; return; }
+        next[t] = null;
+        next.errors[t] = describeJobError(r.status === 'rejected' ? r.reason : (r.value && r.value.error) || 'Empty result');
+      });
+      if (types.every(t => !next[t])) throw new Error(types.map(t => `${t}: ${next.errors[t]}`).join(' · '));
+      next.meta = { ...(analysisJson.meta || {}), generatedAt: new Date().toISOString() };
+      if (key && !Object.keys(next.errors).length) await setCached(key, next);
+      document.querySelectorAll('.rm-ai-btn--seasonality').forEach(updateCacheBadge);
+      return next;
     }
     async function recalcStl(settings, status) {
       if (recalcBusy) return;
@@ -3018,32 +3111,13 @@ function monthStartWeeks(isoYear) {
           return;
         }
       }
-      const ei = analysisJson?.engineInput;
-      if (!ei?.rows?.length) return;
+      if (!analysisJson?.engineInput?.rows?.length) return;
       recalcBusy = true; modelFailed = false; modelSync();
       status.className = 'stl-model__status';
-      const payload = { ...ei.payload, ...settings };
-      const types = hasBothTypes ? ['alpha', 'lambda'] : ['lambda'];
-      const prog = {};
-      const show = () => { status.textContent = `${stlShort(settings)}: ` + types.map(t => `${t === 'alpha' ? 'Alpha' : 'Lambda'} ${prog[t] || 'starting'}`).join(' · '); };
-      show();
       try {
-        const settled = await Promise.allSettled(types.map(t =>
-          runLocalJob({ ...payload, ...ENGINE_VALUE_COLS[t], rows: ei.rows.map(r => ({ ...r })) },   // copies: kept rows never change
-            { onProgress: p => { prog[t] = `${p.done}/${p.total}`; show(); } })));
-        const next = { ...analysisJson, errors: {}, engineInput: { rows: ei.rows, payload } };
-        settled.forEach((r, i) => {
-          const t = types[i];
-          if (r.status === 'fulfilled' && r.value && r.value.by_dcp) { next[t] = r.value; return; }
-          next[t] = null;
-          next.errors[t] = describeJobError(r.status === 'rejected' ? r.reason : (r.value && r.value.error) || 'Empty result');
-        });
-        if (types.every(t => !next[t])) throw new Error(types.map(t => `${t}: ${next.errors[t]}`).join(' · '));
-        next.meta = { ...(analysisJson.meta || {}), generatedAt: new Date().toISOString() };
+        const next = await runSetting(settings, txt => { status.textContent = `${stlShort(settings)}: ${txt}`; });
         saveStlSettings(settings);   // only used when STL_REMEMBER_CHOICE is true
-        if (key && !Object.keys(next.errors).length) await setCached(key, next);
         try { unsafeWindow.proshack.lastStlYoy = next; } catch (e) { /* page object not available */ }
-        document.querySelectorAll('.rm-ai-btn--seasonality').forEach(updateCacheBadge);
         recalcBusy = false;
         dispose();
         showStlModal(next, { fromCache: false });
@@ -3055,6 +3129,226 @@ function monthStartWeeks(isoYear) {
         status.textContent = `Run failed: ${describeJobError(e)}`;
         modelSync();
       }
+    }
+
+    // ─── Compare methods: the five decomposition settings together (band + median trend + agreement chip) ──────
+    const CMP_METHODS = [['1', false], ['1', true], ['0', false], ['0', true], ['str', false]].map(([v, e]) => stlFromSel(v, e));
+    let cmpOn = tsOpts.compareMethods === true;
+    const cmpData = new Map();   // stlSuffix → { alpha, lambda } / { by_dcp } (no raw rows, to save memory)
+    let cmpLoading = null, cmpLoaded = false;
+    const agreeMemo = new Map();
+    const slimResult = a => (a ? { alpha: a.alpha, lambda: a.lambda, by_dcp: a.by_dcp } : null);
+    const byDcpOf = (a, type) => !a ? {} : (a.alpha !== undefined || a.lambda !== undefined)
+      ? ((type === 'alpha' ? a.alpha : a.lambda)?.by_dcp || {}) : (a.by_dcp || {});
+    const cmpKeyOf = s => (analysisJson?.cacheBase ? analysisJson.cacheBase + stlSuffix(s) : null);
+    const cmpInUse = s => stlSuffix(s) === stlSuffix(resultStl);
+    const cmpCached = s => { const k = cmpKeyOf(s); return !!k && isCached(k); };
+    const cmpRunnable = s => !(s.seasonal_method === 'str' && strBlocker());
+    const cmpReady = () => CMP_METHODS.filter(s => cmpInUse(s) || cmpCached(s));
+    const cmpMissing = () => CMP_METHODS.filter(s => !cmpInUse(s) && !cmpCached(s) && cmpRunnable(s));
+    // Loads the current result + every setting cached today (once; later runs are added as they finish)
+    function loadCmp() {
+      if (cmpLoading) return cmpLoading;
+      cmpLoading = (async () => {
+        cmpData.set(stlSuffix(resultStl), slimResult(analysisJson));
+        for (const s of CMP_METHODS) {
+          const suf = stlSuffix(s);
+          if (cmpData.has(suf) || !cmpCached(s)) continue;
+          const hit = await getCached(cmpKeyOf(s));
+          if (hit) cmpData.set(suf, slimResult(hit));
+        }
+        cmpLoaded = true;
+        agreeMemo.clear();
+      })();
+      return cmpLoading;
+    }
+    // Trend (history) + trend forecast (after the history) of every loaded method for one series
+    function methodTrends(type, dcp, dep) {
+      const out = [];
+      CMP_METHODS.forEach(s => {
+        const a = cmpData.get(stlSuffix(s));
+        if (!a) return;
+        const d = byDcpOf(a, type || 'lambda')[`dcp${dcp}_${dep}`];
+        if (!d || d.error || !Array.isArray(d.historical?.trend)) return;
+        const map = new Map();
+        let histEnd = -Infinity, histStart = Infinity;
+        (d.historical.dates || []).forEach((ds, i) => {
+          const t = dayMs(ds), v = d.historical.trend[i];
+          if (!Number.isFinite(t) || v == null || !Number.isFinite(v)) return;
+          map.set(t, v); histEnd = Math.max(histEnd, t); histStart = Math.min(histStart, t);
+        });
+        if (!map.size) return;
+        (d.trend_forecast?.dates || []).forEach((ds, i) => {
+          const t = dayMs(ds), v = d.trend_forecast.values?.[i];
+          if (Number.isFinite(t) && t > histEnd && v != null && Number.isFinite(v)) map.set(t, v);
+        });
+        out.push({ s, name: stlShort(s), map, histEnd, histStart, d });
+      });
+      return out;
+    }
+    // Time Series datasets: lower edge, band (filled to the lower edge) and median trend
+    function buildMethodBand(dcp, dep) {
+      const list = methodTrends(curType(), dcp, dep);
+      if (list.length < AGREE_MIN_METHODS) return [];
+      const ts = [...new Set(list.flatMap(m => [...m.map.keys()]))].sort((a, b) => a - b);
+      const lo = [], hi = [], med = [];
+      ts.forEach(t => {
+        const v = list.map(m => m.map.get(t)).filter(x => x != null).sort((a, b) => a - b);
+        if (v.length < AGREE_MIN_METHODS) return;
+        const n = v.length, md = n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+        lo.push({ x: t, y: v[0] }); hi.push({ x: t, y: v[n - 1] }); med.push({ x: t, y: md });
+      });
+      if (!med.length) return [];
+      const GREEN = '0, 128, 0';
+      return [
+        { _bandLower: true, label: 'Method range lower', data: lo, borderWidth: 0, pointRadius: 0, fill: false, order: 8 },
+        { _key: 'Method range', label: `Method range (lowest → highest trend, ${list.length} of ${CMP_METHODS.length} methods)`, data: hi,
+          borderWidth: 0, pointRadius: 0, fill: '-1', backgroundColor: `rgba(${GREEN}, 0.13)`, order: 8 },
+        { _key: 'Method median trend', label: `Median trend of ${list.length} methods`, data: med,
+          borderColor: 'rgb(0, 90, 0)', backgroundColor: 'transparent', borderWidth: 2, borderDash: [2, 3], pointRadius: 0, order: 1 },
+      ];
+    }
+    // Agreement score for one series: P75 over the last AGREE_WINDOW_DAYS of (highest − lowest trend) ÷ scale
+    function agreementFor(type, dcp, dep) {
+      const mk2 = `${type}|${dcp}|${dep}|${cmpData.size}`;
+      if (agreeMemo.has(mk2)) return agreeMemo.get(mk2);
+      const res = (() => {
+        const list = methodTrends(type, dcp, dep);
+        const n = list.length;
+        if (n < AGREE_MIN_METHODS) return { n, level: 'na' };
+        const end = Math.min(...list.map(m => m.histEnd));
+        const from = end - AGREE_WINDOW_DAYS * 864e5;
+        const days = [...list[0].map.keys()].filter(t => t >= from && t <= end && list.every(m => m.map.has(t))).sort((a, b) => a - b);
+        if (days.length < 7) return { n, level: 'na', why: 'too few common dates' };
+        const q = (arr, p) => { const s = [...arr].sort((a, b) => a - b), i = (s.length - 1) * p, a = Math.floor(i), b = Math.ceil(i); return s[a] + (s[b] - s[a]) * (i - a); };
+        // scale: median trend level, but never below the IQR of the last year's actuals (small / near-zero series)
+        const level = q(days.map(t => q(list.map(m => m.map.get(t)), 0.5)), 0.5);
+        const d = list[0].d, acts = [];
+        (d.historical?.dates || []).forEach((ds, i) => {
+          const t = dayMs(ds), v = d.historical.actual?.[i];
+          if (t >= end - 365 * 864e5 && v != null && Number.isFinite(v) && v !== 0) acts.push(v);
+        });
+        const iqr = acts.length >= 8 ? q(acts, 0.75) - q(acts, 0.25) : 0;
+        const scale = Math.max(Math.abs(level), iqr);
+        if (!(scale > 0)) return { n, level: 'na', why: 'no level to compare with' };
+        const scoreOf = sub => {
+          const rs = days.map(t => { const v = sub.map(m => m.map.get(t)); return (Math.max(...v) - Math.min(...v)) / scale; });
+          return { score: q(rs, 0.75), end: rs[rs.length - 1] };
+        };
+        const all = scoreOf(list);
+        let odd = null;
+        if (all.score >= AGREE_GREEN) {
+          let best = null;
+          list.forEach((m, i) => {
+            const sc = scoreOf(list.filter((_, j) => j !== i)).score;
+            if (!best || sc < best.sc) best = { sc, name: m.name };
+          });
+          if (best && best.sc <= all.score / 2) odd = best.name;
+        }
+        let level2 = all.score < AGREE_GREEN ? 'ok' : all.score <= AGREE_RED ? 'mid' : 'bad';
+        const span = Math.min(...list.map(m => m.histEnd - m.histStart)) / 864e5;
+        const short = span < AGREE_SHORT_DAYS;
+        if (short && level2 === 'ok') level2 = 'mid';
+        return { n, level: level2, score: all.score, end: all.end, odd, short, names: list.map(m => m.name) };
+      })();
+      agreeMemo.set(mk2, res);
+      return res;
+    }
+    function renderAgreeChip(dcp, dep, infPct) {
+      elAgree.innerHTML = '';
+      elAgree.className = 'stl-agree';
+      if (!cmpOn) { elAgree.style.display = 'none'; return; }
+      elAgree.style.display = '';
+      const pct = x => `${(x * 100).toFixed(1)}%`;
+      const dot = mk('span', 'stl-agree__dot');
+      const txt = mk('span');
+      elAgree.append(dot, txt);
+      if (!cmpLoaded) { txt.textContent = 'Comparing methods…'; return; }
+      const a = agreementFor(curType(), dcp, dep);
+      const total = CMP_METHODS.length;
+      if (a.level === 'na') {
+        elAgree.classList.add('stl-agree--na');
+        txt.textContent = a.n < AGREE_MIN_METHODS
+          ? `Compare methods: ${a.n} of ${total} ready (needs ${AGREE_MIN_METHODS})`
+          : `Compare methods: no score (${a.why})`;
+        elAgree.title = a.n < AGREE_MIN_METHODS ? 'Open the Decomposition box and use "Run missing" to compute the other methods.' : '';
+        elAgree.appendChild(makeInfo(AGREE_INFO, { left: true, label: 'About Compare methods' }));
+        return;
+      }
+      const words = { ok: 'Methods agree', mid: 'Methods partly agree', bad: 'Methods disagree' };
+      elAgree.classList.add(`stl-agree--${a.level}`);
+      let inf = '', infLong = '';
+      if (infPct != null && Math.abs(infPct) >= 0.005) {
+        const ratio = Math.abs(infPct) / Math.max(a.score, 1e-9);
+        inf = ratio > 2 ? 'influence clear' : ratio >= 1 ? 'influence borderline' : 'influence unclear';
+        infLong = ratio > 2
+          ? `The influence (${fmtPct(infPct)}) is much bigger than the method spread (${pct(a.score)}): the data is clear enough to judge it.`
+          : ratio >= 1
+            ? `The influence (${fmtPct(infPct)}) is only a little bigger than the method spread (${pct(a.score)}): judge it with care.`
+            : `The influence (${fmtPct(infPct)}) is smaller than the method spread (${pct(a.score)}): the data cannot confirm or reject it.`;
+      }
+      txt.textContent = `${words[a.level]} · ${a.n}/${total}${inf ? ` · ${inf}` : ''}`;
+      elAgree.title = [
+        `Methods compared: ${a.names.join(', ')}.`,
+        `Spread of their trends over the last ${Math.round(AGREE_WINDOW_DAYS / 7)} weeks: ${pct(a.score)} (most days), ${pct(a.end)} on the last day.`,
+        `Green below ${pct(AGREE_GREEN)}, red above ${pct(AGREE_RED)}.`,
+        a.odd ? `Most of the difference comes from ${a.odd}.` : '',
+        a.short ? 'Less than 2 years of history: never shown as fully agreeing.' : '',
+        infLong,
+      ].filter(Boolean).join('\n');
+      elAgree.appendChild(makeInfo(AGREE_INFO, { left: true, label: 'About Compare methods' }));
+    }
+    const AGREE_INFO =
+      '<b>Do the methods agree?</b><br>' +
+      'The history can be split into trend and season in five different ways (the options in the Decomposition box). ' +
+      'If they all draw about the same trend, you can trust it. If they draw different trends, the data does not clearly ' +
+      'show what is happening, and influences should be judged with care.<br><br>' +
+      '<b>On the chart:</b> the <b>green shaded area</b> goes from the lowest to the highest trend of the methods; ' +
+      'narrow is good. The <b>dotted dark-green line</b> is the middle one of them.<br><br>' +
+      '<b>The label:</b> how far apart the trends are over the last 12 weeks, compared with the size of the series. ' +
+      `<b style="color:#4ade80">Agree</b> below ${Math.round(AGREE_GREEN * 100)}%, ` +
+      `<b style="color:#fbbf24">partly</b> up to ${Math.round(AGREE_RED * 100)}%, <b style="color:#f87171">disagree</b> above that. ` +
+      'Hover the label for the numbers and, if one method is the odd one out, which one.<br><br>' +
+      '<b>Influence clear / borderline / unclear:</b> is the influence bigger than the disagreement between the methods? ' +
+      'If it is not, the data cannot tell whether the influence is right.<br><br>' +
+      `Needs at least ${AGREE_MIN_METHODS} of the ${CMP_METHODS.length} methods (use “Run missing”). Results are kept until midnight.`;
+    function setCompare(on) {
+      cmpOn = on;
+      saveTsOpts();
+      if (!on) { renderTs(); return; }
+      renderTs();   // shows "Comparing methods…" until loaded
+      loadCmp().then(() => { if (modalEl.isConnected && cmpOn) renderTs(); });
+    }
+    if (cmpOn) loadCmp().then(() => { if (modalEl.isConnected && cmpOn) renderTs(); });
+    // Runs every missing setting one after the other; each is cached and added to the band as soon as it is done
+    async function runMissing(status) {
+      if (recalcBusy) return;
+      const todo = cmpMissing();
+      if (!todo.length) return;
+      recalcBusy = true; modelFailed = false; modelSync();
+      status.className = 'stl-model__status';
+      await loadCmp();
+      const fails = [];
+      for (let i = 0; i < todo.length; i++) {
+        const s = todo[i];
+        try {
+          const next = await runSetting(s, txt => { status.textContent = `Run missing ${i + 1}/${todo.length} · ${stlShort(s)}: ${txt}`; });
+          cmpData.set(stlSuffix(s), slimResult(next));
+          agreeMemo.clear();
+          if (!modalEl.isConnected) return;
+          if (cmpOn) renderTs();
+        } catch (e) {
+          console.error('[RM AI] Run missing failed', stlShort(s), e);
+          fails.push(`${stlShort(s)}: ${describeJobError(e)}`);
+        }
+        if (!modalEl.isConnected) return;
+        modelSync();
+      }
+      recalcBusy = false;
+      modelFailed = fails.length > 0;
+      status.className = 'stl-model__status' + (fails.length ? ' stl-model__status--bad' : '');
+      status.textContent = fails.length ? `Some runs failed: ${fails.join(' · ')}` : 'All methods ready.';
+      modelSync();
     }
 
     // ─── Viewer header: small "update available" pill (always shown while an update is pending, even after the
@@ -3162,8 +3456,8 @@ function monthStartWeeks(isoYear) {
     // ── Time Series 'Variables' list (replaces the chart legend) ──
     // A series is remembered by a key that stays the same when the DCP / departure / model tag in its label changes.
     const tsKey = ds => ds._key || ds.label;
-    const tsInList = ds => ds.label !== 'YoY lower';                 // drawn with 'YoY range'; never listed
-    const tsShown = ds => !tsHidden.has(ds.label === 'YoY lower' ? 'YoY range (by year)' : tsKey(ds));
+    const tsInList = ds => ds.label !== 'YoY lower' && !ds._bandLower;   // lower edges are drawn with their band; never listed
+    const tsShown = ds => !tsHidden.has(ds.label === 'YoY lower' ? 'YoY range (by year)' : ds._bandLower ? 'Method range' : tsKey(ds));
     function tsVarsBtnText() {
       const n = tsHidden.size;
       return n ? `Variables (${n} hidden) ▾` : 'Variables ▾';
@@ -4771,6 +5065,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
         chartTs = r.chart || null;
         tsBounds = r.bounds || null;
         setInfLabel(elTsInf, r.infPct ?? null, r.nInf);
+        renderAgreeChip(dcp, dep, r.infPct ?? null);
         boundsList = [tsBounds];
         renderCmpChip();
       } else {
@@ -4780,6 +5075,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
           ? `— ${typeTag()}DCP ${elDcp.value} · all departure times (${pairs.length})`
           : `— ${typeTag()}${depLabel(elDep.value)} · all DCPs (${pairs.length})`;
         setInfLabel(elTsInf, null, 0);
+        elAgree.style.display = 'none';  // agreement chip: single series only (the band is drawn on every chart)
         elCmp.style.display = 'none';   // compare overlay is single-series only
         if (!pairs.length) list.appendChild(mk('div', 'stl-empty-state', 'No series available.'));
         tsVarsOpen?.close();
@@ -5229,6 +5525,9 @@ function dcpWeekSegments(dcp = elDcp.value) {
           borderWidth: 1.5, borderDash: [3, 3], pointRadius: 0, spanGaps: false, order: 6 });
       }
 
+      // Compare methods: band (lowest → highest trend of the methods) + median trend
+      const cmpSets = cmpOn ? buildMethodBand(dcp, dep) : [];
+      datasets.push(...cmpSets);
       datasets.push(...buildYoyDatasets({ dcp, dep, histDates, histMap, fcDates, fcValues, msToDay, factorAt, smooth, lambdaWeightAt, smoothTag }));
 
       // Sparse series (one or few flight days) are separated by null dates that come from other
@@ -5255,7 +5554,8 @@ function dcpWeekSegments(dcp = elDcp.value) {
       };
       const raw = [...finite(dsActual), ...finite(dsSysForecast), ...finite(dsInfForecast)].sort((a, b) => a - b);
       const lineVals = [...finite(dsActualSmooth), ...finite(dsSysSmooth), ...finite(dsInfSmooth),
-                        ...finite(dsTrend), ...finite(dsForecast), ...weekdaySets.flatMap(w => finite(w.data))];
+                        ...finite(dsTrend), ...finite(dsForecast), ...weekdaySets.flatMap(w => finite(w.data)),
+                        ...cmpSets.flatMap(w => finite(w.data))];
       let bounds = null;
       if (raw.length >= 10) {
         const q1 = quant(raw, 0.25), q3 = quant(raw, 0.75), iqr = q3 - q1, K = 3;
@@ -5309,7 +5609,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
             legend: { display: false },          // series are listed in the 'Variables' button instead
             tooltip: {
               enabled: tsTips,
-              filter: ctx => !ctx.dataset._yoyBand,
+              filter: ctx => !ctx.dataset._yoyBand && !ctx.dataset._bandLower,
               callbacks: {
                 title: (items) => {
                   const ts = items[0]?.parsed?.x;
@@ -8519,6 +8819,12 @@ function renderTriage() {
   // Saved in Tampermonkey storage; the defaults give the same results as before 0.33.0.
   const STL_SETTINGS_KEY = 'hf_stl_settings';
   // seasonal_method: 'stl' (seasonal_deg 1 / 0) or 'str' (stR.AutoSTRAsync; seasonal_deg not used)
+  // Compare methods: agreement score thresholds (starting values; tune on known markets)
+  const AGREE_WINDOW_DAYS = 84;     // last 12 weeks of history are scored
+  const AGREE_GREEN = 0.05;         // P75 relative spread below this → methods agree
+  const AGREE_RED = 0.12;           // above this → methods disagree
+  const AGREE_MIN_METHODS = 3;      // fewer methods → no band, no score
+  const AGREE_SHORT_DAYS = 730;     // less history than this → best verdict is "partly agree"
   const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, stl_extend: false, seasonal_method: 'stl' });
   function normStl(o) {
     const str = o?.seasonal_method === 'str';
