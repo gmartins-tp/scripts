@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.45.3
+// @version      0.46.0
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -5324,6 +5324,16 @@ function dcpWeekSegments(dcp = elDcp.value) {
     // Read back like the engine's forecast_derived (÷ weekday factor − trend forecast, mean per ISO week) it returns
     // exactly the Historical Mean. Band = mean ± 1σ (hidden when the chart hides its band).
     // Returns the YoY lower / range / line datasets for one Time Series chart ([] when off or no data).
+    // Same calendar date one year back, snapped to the same weekday (nearest), then its ISO week
+    function calAlignedWeek(t) {
+      const d = new Date(t);
+      const ref = new Date(Date.UTC(d.getUTCFullYear() - 1, d.getUTCMonth(), d.getUTCDate()));
+      let diff = (d.getUTCDay() - ref.getUTCDay() + 7) % 7;  // 0..6
+      if (diff > 3) diff -= 7;                                // nearest same weekday
+      ref.setUTCDate(ref.getUTCDate() + diff);
+      return isoWeekYear(ref.toISOString().slice(0, 10)).week;
+    }
+
     function buildYoyDatasets({ dcp, dep, histMap, fcDates, fcValues, factorAt, smooth, lambdaWeightAt, smoothTag }) {
       const out = [];
       if (!showYoy || !fcDates.length) return out;
@@ -5340,7 +5350,8 @@ function dcpWeekSegments(dcp = elDcp.value) {
         if (histMap.has(t)) return;                               // forecast horizon only
         const tf = fcValues[i];
         if (tf == null || !Number.isFinite(tf)) return;
-        const w = isoWeekYear(new Date(t).toISOString().slice(0, 10)).week;
+        //const w = isoWeekYear(new Date(t).toISOString().slice(0, 10)).week;
+        const w = calAlignedWeek(t); 
         const m = mean[w];
         if (m == null || !Number.isFinite(m)) return;
         const fT = factorAt(t);                                   // back to the actual scale; smoothing divides it out again
