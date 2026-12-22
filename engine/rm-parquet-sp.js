@@ -19,12 +19,12 @@
 //   RMParquetSP.selfTest({ toast })                        → 3-row file to cfg.folder (Promise, never rejects)
 //   RMParquetSP.csvToColumns(csv) / columnsToParquet(cols, meta)   (for tests)
 //
-// 1.0.0  Moved out of Historical Forecast - AI Starter 0.36.0 unchanged, except: settings in cfg (configure()),
+// 1.1.0  Moved out of Historical Forecast - AI Starter 0.36.0 unchanged, except: settings in cfg (configure()),
 //        toast and UI version passed in by the caller.
 
 var RMParquetSP = (() => {
   'use strict';
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
 
   const DEFAULTS = Object.freeze({
     enabled: true,
