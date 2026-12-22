@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.38.1
+// @version      0.40.0
 // @description  Validate System Forecasts (Alpha + Lambda) with the STL/YoY engine running locally in the browser (no external server)
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,16 @@
 // ==/UserScript==
 
 // ─── STL / YoY Visualiser ───────────────────────────────────────────────────
+// 0.40.0 (Local)
+//  - Decomposition moved from the header to an options box at the left of the controls bar (visible on every tab):
+//    STL line 1 / STL line 0 / STR + End extension (STL only), each marked "in use", "✓ cached" or "— not run";
+//    one button: Open cached (instant) or Run (Alpha + Lambda). Progress and errors inside the box; a dot on the
+//    button while running (amber) or after a failed run (red). The header keeps a read-only "Model" chip.
+//  - Each decomposition setting is cached on its own: switching and back opens the cached result instead of running.
+//  - STR never uses End extension (greyed out; cache key '_str').
+//  - The main button always runs the default (STL line 1, no End extension); other settings only from the viewer.
+//    STL_REMEMBER_CHOICE = true restores "use the last choice".
+//
 // 0.38.1 (Local)
 //  - Update check reads one small file, engine/version.json {"latest", "min", "message"} (replaces min-version.json);
 //    if it is missing, the published script's @version is read as before.
@@ -338,7 +348,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.38.1-local';
+  const UI_VERSION = '0.40.0-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1724,6 +1734,43 @@ function monthStartWeeks(isoYear) {
         .stl-recalc button:disabled { opacity: .55; cursor: default; }
         .stl-recalc__status { font-size: 11px; color: #64748b; }
         .stl-recalc__status--bad { color: #b3261e; }
+        /* Decomposition options box (controls bar) */
+        .stl-model { position: relative; }
+        .stl-control .stl-model__btn { display: inline-flex; align-items: center; gap: 8px; min-width: 150px; text-align: left; cursor: pointer; }
+        .stl-model__btn::after { content: '▾'; margin-left: auto; color: #94a3b8; }
+        .stl-control .stl-model__btn:hover, .stl-model--open .stl-model__btn { border-color: #1a73e8; }
+        .stl-model__dot { display: none; width: 8px; height: 8px; border-radius: 50%; flex: none; }
+        .stl-model__dot--busy { display: inline-block; background: #d97706; animation: stl-model-pulse 1s infinite ease-in-out; }
+        .stl-model__dot--bad { display: inline-block; background: #dc2626; }
+        @keyframes stl-model-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+        .stl-model__pop {
+          display: none; position: absolute; left: 0; top: calc(100% + 4px); z-index: 70; width: 340px;
+          background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; box-shadow: 0 6px 18px rgba(15, 23, 42, .15);
+          padding: 6px 0; font-size: 12px; color: #334155;
+        }
+        .stl-model--open .stl-model__pop { display: block; }
+        .stl-model__head { padding: 2px 12px 6px; font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: .4px; border-bottom: 1px solid #f1f5f9; margin-bottom: 4px; }
+        .stl-control .stl-model__opt, .stl-control .stl-model__ext {
+          display: flex; align-items: flex-start; gap: 8px; padding: 6px 12px; cursor: pointer;
+          font-size: 12px; font-weight: 400; color: #334155; text-transform: none; letter-spacing: 0;
+        }
+        .stl-model__opt:hover, .stl-model__ext:hover { background: #f8fafc; }
+        .stl-model__opt input, .stl-model__ext input { margin: 2px 0 0; cursor: inherit; }
+        .stl-control .stl-model__opt--off, .stl-control .stl-model__ext--off { color: #94a3b8; cursor: default; background: none; }
+        .stl-model__txt { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+        .stl-model__name { font-weight: 600; }
+        .stl-model__note { font-size: 11px; color: #64748b; line-height: 1.35; }
+        .stl-model__tag { flex: none; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 3px; background: #f1f5f9; color: #94a3b8; white-space: nowrap; }
+        .stl-model__tag--ok { background: #dcfce7; color: #166534; }
+        .stl-model__tag--use { background: #e8f0fe; color: #1a73e8; }
+        .stl-control .stl-model__ext { border-top: 1px solid #f1f5f9; margin-top: 2px; align-items: center; }
+        .stl-model__foot { padding: 8px 12px 4px; border-top: 1px solid #f1f5f9; }
+        .stl-control .stl-model__act { width: 100%; min-width: 0; cursor: pointer; font-weight: 600; }
+        .stl-control .stl-model__act--go { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+        .stl-control .stl-model__act:disabled { opacity: .6; cursor: default; }
+        .stl-model__status { padding: 4px 12px 2px; font-size: 11px; color: #64748b; }
+        .stl-model__status:empty { display: none; }
+        .stl-model__status--bad { color: #b3261e; }
         .stl-banner { width: 100%; padding: 6px 10px; border-radius: 6px; font-size: 12px; }
         .stl-status {
           display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
@@ -2154,6 +2201,10 @@ function monthStartWeeks(isoYear) {
           <button class="stl-tab" data-tab="diagnostics">Diagnostics</button>
         </div>
         <div class="stl-modal__controls">
+          <div class="stl-control" id="stl-ctl-model">
+            <label>Decomposition</label>
+            <div id="stl-model-slot"></div>
+          </div>
           ${hasBothTypes ? `
           <div class="stl-control" id="stl-ctl-type">
             <label>Analysis Type</label>
@@ -2689,62 +2740,147 @@ function monthStartWeeks(isoYear) {
       return assessMemo.get(k);
     }
 
-    // ─── Header bar: STL settings of this result + ⟳ Recalculate ──────────────
-    // Runs Alpha + Lambda again on the rows kept with the result (engineInput), with the chosen
-    // seasonal_deg / stl_extend, then reopens the viewer with the new result.
+    // ─── Decomposition: options box in the controls bar (applies to every tab) ──────
+    // Choose a setting, then Open cached (instant) or Run (Alpha + Lambda again on the kept rows).
+    // Every setting has its own cache entry; the box shows which ones are cached.
     const resultStl = normStl(analysisJson?.engineInput?.payload || STL_DEFAULT);
+    const STL_OPTIONS = [
+      { v: '1',   name: 'STL · line 1', note: 'Default. The yearly pattern can drift from year to year.' },
+      { v: '0',   name: 'STL · line 0 (flat)', note: 'Weighted average of the years; recent changes go to the trend.' },
+      { v: 'str', name: 'STR (AutoSTR)', note: 'Trend and pattern fitted together by regression; smoothness chosen by cross-validation. Slower.' },
+    ];
+    const stlShort = o => (o.seasonal_method === 'str' ? 'STR' : `STL · line ${o.seasonal_deg}${o.stl_extend ? ' + ext' : ''}`);
     let recalcBusy = false;
-    function renderStlControl(bar) {
-      const wrap = mk('span', 'stl-chip stl-recalc');
-      wrap.appendChild(mk('b', null, 'STL'));
-      const sel = mk('select');
-      sel.innerHTML = '<option value="1">Seasonal fit: line (1)</option><option value="0">Seasonal fit: flat (0)</option>' +
-        '<option value="str">Seasonal fit: STR (AutoSTRAsync)</option>';
-      sel.value = stlSelValue(resultStl);
-      const strBlock = strBlocker();
-      if (strBlock) { const o = sel.querySelector('option[value="str"]'); o.disabled = true; o.title = strBlock; }
-      sel.title = 'How the yearly seasonal pattern may change from year to year.\n' +
-        'Line (1): it can drift year by year (as before). With 2–4 years, the latest year pulls it strongly.\n' +
-        'Flat (0): a weighted average of the years. Recent changes go to the trend instead.\n' +
-        'STR: trend and yearly pattern fitted together by regression (stR.AutoSTRAsync); how smooth each is, and how\n' +
-        'much the pattern may change between years, is chosen by cross-validation per series. Slower than STL.' +
-        (strBlock ? `\n(STR unavailable: ${strBlock})` : '');
-      const extLab = mk('label');
-      const ext = mk('input'); ext.type = 'checkbox'; ext.checked = resultStl.stl_extend;
-      extLab.append(ext, doc().createTextNode('End extension'));
-      extLab.title = 'Before the yearly STL, extend both ends of the series with a damped-trend forecast\n' +
-        '(half the trend window), then cut the extension off. Makes the end of the trend react faster to changes;\n' +
-        'with steady growth it can flatten the end slightly.';
-      const btn = mk('button', null, '⟳ Recalculate'); btn.type = 'button';
-      const status = mk('span', 'stl-recalc__status');
-      wrap.append(sel, extLab, btn, status);
-      bar.appendChild(wrap);
-
-      const chosen = () => stlFromSel(sel.value, ext.checked);
+    let modelFailed = false;
+    let modelSync = () => {};
+    function renderModelControl() {
+      const slot = modalEl.querySelector('#stl-model-slot');
+      if (!slot) return;
+      slot.innerHTML = '';
       const blocker = !analysisJson?.engineInput?.rows?.length
         ? 'This result has no raw data (older format). Run the analysis again first.'
         : !engineHasStlSettings() ? 'The local engine is older than 1.2 and ignores these settings. Update rm-local-engine.js.' : '';
-      const sync = () => {
-        const changed = stlSuffix(chosen()) !== stlSuffix(resultStl);
-        btn.disabled = recalcBusy || !!blocker || !changed;
-        btn.classList.toggle('stl-recalc--go', changed && !btn.disabled);
-        sel.disabled = ext.disabled = recalcBusy || !!blocker;
-        btn.title = blocker || (changed ? `Run Alpha + Lambda again with: ${stlLabel(chosen())}` : `This result uses: ${stlLabel(resultStl)}`);
+      const strBlock = strBlocker();
+      const wrap = mk('div', 'stl-model');
+      const btn = mk('button', 'stl-model__btn');
+      btn.type = 'button';
+      btn.setAttribute('aria-haspopup', 'dialog');
+      const dot = mk('span', 'stl-model__dot');
+      btn.append(mk('span', null, stlShort(resultStl)), dot);
+      const pop = mk('div', 'stl-model__pop');
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', 'Decomposition');
+      pop.appendChild(mk('div', 'stl-model__head', 'Decomposition · applies to all tabs'));
+      const group = `stl-model-${Math.random().toString(36).slice(2, 8)}`;
+      const radios = {};
+      STL_OPTIONS.forEach(o => {
+        const row = mk('label', 'stl-model__opt');
+        const r = mk('input');
+        r.type = 'radio'; r.name = group; r.value = o.v;
+        const txt = mk('span', 'stl-model__txt');
+        txt.append(mk('span', 'stl-model__name', o.name), mk('span', 'stl-model__note', o.note));
+        const tag = mk('span', 'stl-model__tag');
+        row.append(r, txt, tag);
+        pop.appendChild(row);
+        const off = o.v === 'str' && !!strBlock;
+        if (off) { r.disabled = true; row.classList.add('stl-model__opt--off'); row.title = `STR unavailable: ${strBlock}`; }
+        radios[o.v] = { r, tag, off };
+        r.addEventListener('change', () => modelSync());
+      });
+      (radios[stlSelValue(resultStl)] || radios['1']).r.checked = true;
+      const extLab = mk('label', 'stl-model__ext');
+      const ext = mk('input');
+      ext.type = 'checkbox';
+      ext.checked = resultStl.stl_extend;
+      extLab.append(ext, mk('span', null, 'End extension (STL only)'));
+      extLab.title = 'Before the yearly STL, extend both ends with a damped-trend forecast, then cut it off.\n' +
+        'Makes the end of the trend react faster; with steady growth it can flatten the end slightly. Not used with STR.';
+      ext.addEventListener('change', () => modelSync());
+      pop.appendChild(extLab);
+      const foot = mk('div', 'stl-model__foot');
+      const act = mk('button', 'stl-model__act');
+      act.type = 'button';
+      foot.appendChild(act);
+      const status = mk('div', 'stl-model__status');
+      status.setAttribute('aria-live', 'polite');
+      pop.append(foot, status);
+      wrap.append(btn, pop);
+      slot.appendChild(wrap);
+      const chosenOf = v => stlFromSel(v, v !== 'str' && ext.checked);
+      const selected = () => chosenOf(Object.keys(radios).find(k => radios[k].r.checked) || '1');
+      const inUse = s => stlSuffix(s) === stlSuffix(resultStl);
+      const cachedS = s => !!analysisJson?.cacheBase && isCached(analysisJson.cacheBase + stlSuffix(s));
+      modelSync = () => {
+        if (!wrap.isConnected) return;
+        const s = selected();
+        const isStr = s.seasonal_method === 'str';
+        if (isStr) ext.checked = false;
+        ext.disabled = isStr || recalcBusy || !!blocker;
+        extLab.classList.toggle('stl-model__ext--off', ext.disabled);
+        Object.entries(radios).forEach(([v, x]) => {
+          const o = chosenOf(v);
+          const use = inUse(o), hit = !use && cachedS(o);
+          x.tag.textContent = use ? 'in use' : hit ? '✓ cached' : '— not run';
+          x.tag.className = 'stl-model__tag' + (use ? ' stl-model__tag--use' : hit ? ' stl-model__tag--ok' : '');
+          x.r.disabled = x.off || recalcBusy;
+        });
+        const same = inUse(s), hit = !same && cachedS(s);
+        if (recalcBusy) { act.textContent = 'Running…'; act.disabled = true; }
+        else if (same) { act.textContent = 'In use'; act.disabled = true; }
+        else if (hit) { act.textContent = '↺ Open cached'; act.disabled = false; }
+        else { act.textContent = '⟳ Run (Alpha + Lambda, a few minutes)'; act.disabled = !!blocker; }
+        act.title = !same && !hit && blocker ? blocker : '';
+        act.classList.toggle('stl-model__act--go', !act.disabled);
+        dot.className = 'stl-model__dot' + (recalcBusy ? ' stl-model__dot--busy' : modelFailed ? ' stl-model__dot--bad' : '');
+        btn.title = `Decomposition: ${stlLabel(resultStl)}${recalcBusy ? ' · running…' : modelFailed ? ' · last run failed' : ''}`;
       };
-      sel.onchange = sync; ext.onchange = sync;
-      btn.onclick = () => recalcStl(chosen(), btn, status, sync);
-      sync();
+      // open / close like the Time Series ⚙ box; an unapplied choice is dropped on close
+      const onDown = e => { if (!wrap.contains(e.target)) close(); };
+      const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+      function close() {
+        wrap.classList.remove('stl-model--open');
+        btn.setAttribute('aria-expanded', 'false');
+        try { doc().removeEventListener('mousedown', onDown, true); doc().removeEventListener('keydown', onKey, true); } catch (e) { /* window gone */ }
+        if (!recalcBusy) {
+          (radios[stlSelValue(resultStl)] || radios['1']).r.checked = true;
+          ext.checked = resultStl.stl_extend;
+          modelSync();
+        }
+      }
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (wrap.classList.contains('stl-model--open')) { close(); return; }
+        wrap.classList.add('stl-model--open');
+        btn.setAttribute('aria-expanded', 'true');
+        modelSync();
+        doc().addEventListener('mousedown', onDown, true);
+        doc().addEventListener('keydown', onKey, true);
+      });
+      act.addEventListener('click', () => recalcStl(selected(), status));
+      btn.setAttribute('aria-expanded', 'false');
+      modelSync();
     }
-
-    async function recalcStl(settings, btn, status, sync) {
+    async function recalcStl(settings, status) {
+      if (recalcBusy) return;
+      // Each setting has its own cache entry: switching and back opens it instead of running again
+      const key = analysisJson?.cacheBase ? analysisJson.cacheBase + stlSuffix(settings) : null;
+      if (key) {
+        const hit = await getCached(key);
+        if (hit) {
+          try { unsafeWindow.proshack.lastStlYoy = hit; } catch (e) { /* page object not available */ }
+          dispose();
+          showStlModal(hit, { fromCache: true });
+          return;
+        }
+      }
       const ei = analysisJson?.engineInput;
-      if (recalcBusy || !ei?.rows?.length) return;
-      recalcBusy = true; sync();
-      status.className = 'stl-recalc__status';
+      if (!ei?.rows?.length) return;
+      recalcBusy = true; modelFailed = false; modelSync();
+      status.className = 'stl-model__status';
       const payload = { ...ei.payload, ...settings };
       const types = hasBothTypes ? ['alpha', 'lambda'] : ['lambda'];
       const prog = {};
-      const show = () => { status.textContent = 'Recalculating… ' + types.map(t => `${t === 'alpha' ? 'Alpha' : 'Lambda'} ${prog[t] || 'starting'}`).join(' · '); };
+      const show = () => { status.textContent = `${stlShort(settings)}: ` + types.map(t => `${t === 'alpha' ? 'Alpha' : 'Lambda'} ${prog[t] || 'starting'}`).join(' · '); };
       show();
       try {
         const settled = await Promise.allSettled(types.map(t =>
@@ -2759,10 +2895,8 @@ function monthStartWeeks(isoYear) {
         });
         if (types.every(t => !next[t])) throw new Error(types.map(t => `${t}: ${next.errors[t]}`).join(' · '));
         next.meta = { ...(analysisJson.meta || {}), generatedAt: new Date().toISOString() };
-        saveStlSettings(settings);   // next runs (button click) use the same settings
-        if (analysisJson.cacheBase && !Object.keys(next.errors).length) {
-          await setCached(analysisJson.cacheBase + stlSuffix(settings), next);
-        }
+        saveStlSettings(settings);   // only used when STL_REMEMBER_CHOICE is true
+        if (key && !Object.keys(next.errors).length) await setCached(key, next);
         try { unsafeWindow.proshack.lastStlYoy = next; } catch (e) { /* page object not available */ }
         document.querySelectorAll('.rm-ai-btn--seasonality').forEach(updateCacheBadge);
         recalcBusy = false;
@@ -2771,9 +2905,10 @@ function monthStartWeeks(isoYear) {
       } catch (e) {
         console.error('[RM AI] STL recalculation failed', e);
         recalcBusy = false;
-        status.className = 'stl-recalc__status stl-recalc__status--bad';
-        status.textContent = `Recalculation failed: ${describeJobError(e)}`;
-        sync();
+        modelFailed = true;
+        status.className = 'stl-model__status stl-model__status--bad';
+        status.textContent = `Run failed: ${describeJobError(e)}`;
+        modelSync();
       }
     }
 
@@ -2805,7 +2940,7 @@ function monthStartWeeks(isoYear) {
       }
       chip('Backend', versions.length ? versions.join(', ') : 'version not reported', !versions.length);
       chip('UI', UI_VERSION);
-      renderStlControl(bar);
+      chip('Model', stlShort(resultStl));
 
       Object.keys(errors).forEach(type => {
         const b = mk('div', 'stl-banner stl-banner--bad',
@@ -8060,6 +8195,7 @@ function renderTriage() {
     modalEl.querySelector('.stl-modal__x').onclick = dispose;
 
     renderMeta();
+    renderModelControl();
     applyTabControls('time-series');
     watchSize();
     updateAll();
@@ -8216,13 +8352,16 @@ function renderTriage() {
   const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, stl_extend: false, seasonal_method: 'stl' });
   function normStl(o) {
     const str = o?.seasonal_method === 'str';
-    return { seasonal_deg: str ? 1 : Number(o?.seasonal_deg) === 0 ? 0 : 1, stl_extend: o?.stl_extend === true,
+    return { seasonal_deg: str ? 1 : Number(o?.seasonal_deg) === 0 ? 0 : 1,
+             stl_extend: !str && o?.stl_extend === true,           // STR: end extension never used
              seasonal_method: str ? 'str' : 'stl' };
   }
   // Seasonal fit <select> value ↔ settings
   const stlSelValue = o => (o.seasonal_method === 'str' ? 'str' : String(o.seasonal_deg));
   const stlFromSel = (v, extend) => normStl({ seasonal_method: v === 'str' ? 'str' : 'stl', seasonal_deg: v === '0' ? 0 : 1, stl_extend: extend });
+  const STL_REMEMBER_CHOICE = false;   // false: the main button always runs STL_DEFAULT (line 1, no end extension)
   function stlSettings() {
+    if (!STL_REMEMBER_CHOICE) return { ...STL_DEFAULT };
     let s;
     try {
       const v = typeof GM_getValue === 'function' ? GM_getValue(STL_SETTINGS_KEY, null) : null;
