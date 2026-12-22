@@ -29,7 +29,7 @@ var RMParquetSP = (() => {
   const DEFAULTS = Object.freeze({
     enabled: true,
     siteUrl: 'https://tapnet.sharepoint.com/sites/GR',
-    folder: '/sites/GR/Shared Documents/Demand/teste',
+    folder: '/sites/GR/Shared Documents/Demand/zDatasets',
     maxBytes: 200 * 1024 * 1024,                                          // single-request upload limit kept well below SharePoint's
     parquetLibUrl: 'https://esm.sh/hyparquet-writer@0.16.1?bundle',       // pinned version
     // 'ZSTD' (smaller files) or 'SNAPPY' (hyparquet-writer's built-in default).
