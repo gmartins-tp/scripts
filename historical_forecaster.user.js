@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.41.1
+// @version      0.42.0
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,10 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.42.0 (Local)
+//  - Viewer header shows a small "ForecastIQ x.y.z available · Update" pill whenever a newer version is published,
+//    also after the page banner was closed with × (the page banner still snoozes for 8 h).
+//
 // 0.41.1 (Local)
 //  - @name back to "Historical Forecast - AI Starter": the script manager identifies an installed script by @name +
 //    @namespace, so a new @name could install a second copy instead of updating. Everything users see stays ForecastIQ.
@@ -357,7 +361,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.41.1-local';
+  const UI_VERSION = '0.42.0-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1516,6 +1520,15 @@ function monthStartWeeks(isoYear) {
         }
         .stl-modal__title { font-size: 16px; font-weight: 600; color: #1e293b; margin: 0; }
         .stl-modal__subtitle { margin-left: 8px; font-size: 13px; font-weight: 400; color: #64748b; }
+        /* update available: small pill in the viewer header */
+        .stl-upd { display: none; align-items: center; gap: 8px; margin-left: auto; margin-right: 12px; padding: 3px 4px 3px 10px;
+          border: 1px solid #bfdbfe; border-radius: 14px; background: #eff6ff; color: #1e40af; font-size: 12px; white-space: nowrap; }
+        .stl-upd--on { display: inline-flex; }
+        .stl-upd__dot { width: 7px; height: 7px; border-radius: 50%; background: #1a73e8; flex: none; }
+        .stl-upd__btn { font: inherit; font-size: 11px; font-weight: 600; padding: 2px 10px; border: 0; border-radius: 10px;
+          background: #1a73e8; color: #fff; cursor: pointer; }
+        .stl-upd__btn:hover { background: #1765cc; }
+        .stl-upd--done .stl-upd__btn { display: none; }
         .stl-modal__close {
           background: #e2e8f0; border: none; border-radius: 6px;
           width: 32px; height: 32px; font-size: 18px; cursor: pointer;
@@ -2193,6 +2206,7 @@ function monthStartWeeks(isoYear) {
       <div class="stl-modal">
         <div class="stl-modal__header">
           <h3 class="stl-modal__title">ForecastIQ <span class="stl-modal__subtitle">statistical seasonality &amp; influence review</span></h3>
+          <span class="stl-upd" id="stl-upd" role="status"></span>
           <div style="display:flex; gap:6px;">
             <button class="stl-modal__close stl-modal__popout" title="Open in separate window">⧉</button>
             <button class="stl-modal__close stl-modal__x" title="Close">×</button>
@@ -2920,6 +2934,30 @@ function monthStartWeeks(isoYear) {
         status.textContent = `Run failed: ${describeJobError(e)}`;
         modelSync();
       }
+    }
+
+    // ─── Viewer header: small "update available" pill (always shown while an update is pending, even after the
+    // page banner was closed with ×). Uses the last update check; never fetches anything itself.
+    function renderUpdatePill() {
+      const pill = modalEl.querySelector('#stl-upd');
+      if (!pill) return;
+      pill.innerHTML = '';
+      pill.className = 'stl-upd';
+      let cur = '', remote = null;
+      try { cur = installedVersion(); remote = updateGate.remote; } catch (e) { return; }   // update check not loaded
+      if (!remote || verCmp(remote, cur) <= 0) return;
+      const txt = mk('span', null, `ForecastIQ ${remote} available (you have ${cur})`);
+      const go = mk('button', 'stl-upd__btn', 'Update');
+      go.type = 'button';
+      go.title = 'Opens the script manager\'s update page';
+      go.addEventListener('click', e => {
+        e.stopPropagation();
+        window.open(UPDATE_SCRIPT_URL, '_blank');
+        pill.classList.add('stl-upd--done');
+        txt.textContent = 'After installing the update, reload this page (F5)';
+      });
+      pill.append(mk('span', 'stl-upd__dot'), txt, go);
+      pill.classList.add('stl-upd--on');
     }
 
     // ─── Header bar: what this result is based on ────────────────────────────
@@ -8205,6 +8243,7 @@ function renderTriage() {
     modalEl.querySelector('.stl-modal__x').onclick = dispose;
 
     renderMeta();
+    renderUpdatePill();
     renderModelControl();
     applyTabControls('time-series');
     watchSize();
