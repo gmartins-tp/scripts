@@ -9155,12 +9155,12 @@ function renderTriage() {
     return lib.save(csvString, origin, destination, { uiVersion: UI_VERSION, toast: spToast });
   }
   // Tampermonkey / ScriptCat menu: Parquet writer + upload with a 3-row file
-  try {
-    GM_registerMenuCommand('Test: Parquet → SharePoint', () => {
-      try { rmParquet().selfTest({ toast: spToast }); }
-      catch (e) { console.error('[RM AI] Parquet test failed', e); spToast(`Parquet test FAILED:\n${e.message}`, 'error', 30000); }
-    });
-  } catch { /* menu not available */ }
+  //try {
+  //  GM_registerMenuCommand('Test: Parquet → SharePoint', () => {
+  //    try { rmParquet().selfTest({ toast: spToast }); }
+  //    catch (e) { console.error('[RM AI] Parquet test failed', e); spToast(`Parquet test FAILED:\n${e.message}`, 'error', 30000); }
+  //  });
+  //} catch { /* menu not available */ }
   // <<< PARQUET → SHAREPOINT <<<
 
   // Toast (bottom right): used by the SharePoint export and the AI test log
