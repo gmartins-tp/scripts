@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.44.5
+// @version      0.45.0
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,14 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.45.0 (Local)
+//  - Compare methods, step 2: Weekly Seasonality chart gets the same band (lowest → highest Historical Mean of the
+//    methods, per ISO week) and a dotted median line, in the chosen scale (Absolute / Relative).
+//  - Season agreement (always on the Relative scale, so it is comparable across series): per ISO week, highest −
+//    lowest relative effect of the methods; P90 over the weeks → green < AGREE_SEAS_GREEN ≤ amber ≤ AGREE_SEAS_RED
+//    < red. Methods that put the peak week or the low week more than AGREE_PEAK_TOL_WEEKS apart → red.
+//  - Chip on the Weekly Seasonality chart; the Time Series chip now shows the worse of trend and season agreement.
+//
 // 0.44.5 (Local)
 //  - Renamed in the UI: STL · line 1 → STL · adaptive season, STL · line 0 (flat) → STL · stable season,
 //    End extension → End correction. Labels only: settings, engine payload and cache keys are unchanged.
@@ -402,7 +410,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.44.5-local';
+  const UI_VERSION = '0.45.0-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1836,7 +1844,7 @@ function monthStartWeeks(isoYear) {
         .stl-model__status:empty { display: none; }
         .stl-model__status--bad { color: #b3261e; }
         .stl-model__head--sub { margin-top: 6px; border-top: 1px solid #f1f5f9; padding-top: 8px; }
-        .stl-model__cmprun { padding: 2px 12px 6px 33px; }
+        .stl-model__cmprun { padding: 2px 12px 6px 10px; }
         .stl-model__cmplist { padding: 0 12px 4px 33px; }
         .stl-model__cmplist-h { font-size: 10px; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: .4px; margin: 2px 0 2px; }
         .stl-control .stl-model__cmpm { display: flex; align-items: center; gap: 6px; padding: 2px 0; cursor: pointer;
@@ -2781,6 +2789,9 @@ function monthStartWeeks(isoYear) {
         'Holidays are not aligned: like the chart, a moving holiday (e.g. Easter) stays in its ISO week.'));
 
     const seasTitle = seasCanvas.closest('.stl-chart-box').querySelector('.stl-chart-box__title');
+    const elSeasAgree = mk('span', 'stl-agree');   // Compare methods: season agreement chip (single-series view)
+    elSeasAgree.style.display = 'none';
+    modalEl.querySelector('#seas-subtitle').after(elSeasAgree);
     addTick(seasTitle, 'Tooltips', seasTips, on => { seasTips = on; allSeasCharts().forEach(c => setTips(c, on)); });
 
 
@@ -2905,8 +2916,8 @@ function monthStartWeeks(isoYear) {
         ['Adaptive season and stable season give very different pictures and you don’t know which to trust.',
          'You want a second opinion on an important market and don’t mind waiting.']),
       cmp: '<span class="stl-info__t">Compare methods</span>' +
-        '<p>Draws <b>all five ways of splitting the history</b> together on the Time Series chart: a <b>green shaded area</b> ' +
-        'from the lowest to the highest trend, and a <b>dotted line</b> in the middle.</p>' +
+        '<p>Draws <b>all five ways of splitting the history</b> together on the Time Series and Weekly Seasonality charts: ' +
+        'a <b>green shaded area</b> from the lowest to the highest line, and a <b>dotted line</b> in the middle.</p>' +
         '<p>A label next to “Avg Influence” says whether the methods <b>agree</b>, <b>partly agree</b> or <b>disagree</b>, and ' +
         'whether the influence is bigger than that disagreement.</p>' +
         '<span class="stl-info__h">Why it helps</span><ul>' +
@@ -3025,7 +3036,7 @@ function monthStartWeeks(isoYear) {
       cmpChk.checked = cmpOn;
       const cmpTxt = mk('span', 'stl-model__txt');
       const cmpNote = mk('span', 'stl-model__note');
-      cmpTxt.append(mk('span', null, 'Show all methods on the Time Series chart'), cmpNote);
+      cmpTxt.append(mk('span', null, 'Show all methods on the charts'), cmpNote);
       cmpLab.append(cmpChk, cmpTxt, modelInfo('cmp', 'About Compare methods'));
       cmpChk.addEventListener('change', () => { setCompare(cmpChk.checked); modelSync(); });
       // One tick per method: leave a clearly wrong method out of the band and the score
@@ -3041,7 +3052,7 @@ function monthStartWeeks(isoYear) {
           const suf = stlSuffix(m);
           if (c.checked) cmpExcluded.delete(suf); else cmpExcluded.add(suf);
           agreeMemo.clear();
-          if (cmpOn) renderTs();
+          if (cmpOn) rerenderCmp();
           modelSync();
         });
         cmpList.appendChild(row);
@@ -3340,6 +3351,107 @@ function monthStartWeeks(isoYear) {
       agreeMemo.set(mk2, res);
       return res;
     }
+    const rerenderCmp = () => { renderTs(); renderSeas(); };
+    const LEVEL_RANK = { ok: 0, mid: 1, bad: 2 };
+    const AGREE_WORDS = { ok: 'Methods agree', mid: 'Methods partly agree', bad: 'Methods disagree' };
+    // Historical Mean per ISO week of every included method, Absolute or Relative scale
+    function methodSeasons(type, dcp, dep, rel) {
+      const out = [];
+      CMP_METHODS.forEach(s => {
+        if (cmpExcluded.has(stlSuffix(s))) return;
+        const a = cmpData.get(stlSuffix(s));
+        if (!a) return;
+        const d = byDcpOf(a, type || 'lambda')[`dcp${dcp}_${dep}`];
+        const root = d && !d.error ? (rel ? d.relative_weekly_seasonality : d.weekly_seasonality) : null;
+        if (!root?.historical?.weeks) return;
+        const m = wkMap(root.historical, 'mean');
+        const mean = new Map();
+        Object.keys(m).forEach(w => { const v = m[w]; if (v != null && Number.isFinite(v)) mean.set(+w, v); });
+        if (mean.size) out.push({ s, name: stlShort(s), mean });
+      });
+      return out;
+    }
+    // Weekly Seasonality datasets (category axis = ISO weeks): lower edge, band, median
+    function buildSeasMethodBand(dcp, dep, weeks) {
+      const list = methodSeasons(curType(), dcp, dep, scaleMode === 'relative');
+      if (list.length < AGREE_MIN_METHODS) return [];
+      const lo = [], hi = [], med = [];
+      weeks.forEach(w => {
+        const v = list.map(m => m.mean.get(w)).filter(x => x != null).sort((a, b) => a - b);
+        if (v.length < AGREE_MIN_METHODS) { lo.push(null); hi.push(null); med.push(null); return; }
+        const n = v.length;
+        lo.push(v[0]); hi.push(v[n - 1]); med.push(n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2);
+      });
+      if (!med.some(v => v != null)) return [];
+      return [
+        { label: 'Method range lower', data: lo, borderWidth: 0, pointRadius: 0, fill: false, spanGaps: false, order: 9 },
+        { label: `Method range (${list.length} methods)`, data: hi, borderWidth: 0, pointRadius: 0, fill: '-1',
+          backgroundColor: 'rgba(0, 128, 0, 0.13)', spanGaps: false, order: 9 },
+        { label: `Median of ${list.length} methods`, data: med, borderColor: 'rgb(0, 90, 0)', backgroundColor: 'transparent',
+          borderWidth: 2, borderDash: [2, 3], pointRadius: 0, spanGaps: false, order: 0 },
+      ];
+    }
+    // Season agreement (Relative scale): P90 over ISO weeks of (highest − lowest effect); peak / low week check
+    function seasAgreementFor(type, dcp, dep) {
+      const mk2 = `seas|${type}|${dcp}|${dep}|${cmpData.size}|${[...cmpExcluded].sort().join(',')}`;
+      if (agreeMemo.has(mk2)) return agreeMemo.get(mk2);
+      const res = (() => {
+        const list = methodSeasons(type, dcp, dep, true);
+        const n = list.length;
+        if (n < AGREE_MIN_METHODS) return { n, level: 'na' };
+        const weeks = [...list[0].mean.keys()].filter(w => list.every(m => m.mean.has(w))).sort((a, b) => a - b);
+        if (weeks.length < 10) return { n, level: 'na', why: 'too few common weeks' };
+        const q = (arr, p) => { const s = [...arr].sort((a, b) => a - b), i = (s.length - 1) * p, a = Math.floor(i), b = Math.ceil(i); return s[a] + (s[b] - s[a]) * (i - a); };
+        const scoreOf = sub => q(weeks.map(w => { const v = sub.map(m => m.mean.get(w)); return Math.max(...v) - Math.min(...v); }), 0.9);
+        const score = scoreOf(list);
+        // peak / low week of each method; circular distance between ISO weeks
+        const ext = (m, pick) => weeks.reduce((b, w) => (b == null || pick(m.mean.get(w), m.mean.get(b)) ? w : b), null);
+        const wDist = (a, b) => { const d = Math.abs(a - b); return Math.min(d, 52 - d); };
+        const spreadW = arr => Math.max(...arr.flatMap(a => arr.map(b => wDist(a, b))));
+        const peaks = list.map(m => ext(m, (x, y) => x > y)), lows = list.map(m => ext(m, (x, y) => x < y));
+        const peakOff = spreadW(peaks) > AGREE_PEAK_TOL_WEEKS, lowOff = spreadW(lows) > AGREE_PEAK_TOL_WEEKS;
+        let odd = null;
+        if (score >= AGREE_SEAS_GREEN) {
+          let best = null;
+          list.forEach((m, i) => { const sc = scoreOf(list.filter((_, j) => j !== i)); if (!best || sc < best.sc) best = { sc, name: m.name }; });
+          if (best && best.sc <= score / 2) odd = best.name;
+        }
+        let level = score < AGREE_SEAS_GREEN ? 'ok' : score <= AGREE_SEAS_RED ? 'mid' : 'bad';
+        if (peakOff || lowOff) level = 'bad';
+        return { n, level, score, odd, peakOff, lowOff, peaks, lows, names: list.map(m => m.name) };
+      })();
+      agreeMemo.set(mk2, res);
+      return res;
+    }
+    const seasDetail = s => [
+      `Season: the methods' weekly effects differ by ${(s.score * 100).toFixed(1)} points (90% of weeks are closer than that).`,
+      `Season: green below ${Math.round(AGREE_SEAS_GREEN * 100)} points, red above ${Math.round(AGREE_SEAS_RED * 100)}.`,
+      s.peakOff ? `Season: the methods disagree on the busiest week (weeks ${[...new Set(s.peaks)].sort((a, b) => a - b).join(', ')}).` : '',
+      s.lowOff ? `Season: the methods disagree on the quietest week (weeks ${[...new Set(s.lows)].sort((a, b) => a - b).join(', ')}).` : '',
+      s.odd ? `Season: most of the difference comes from ${s.odd}.` : '',
+    ].filter(Boolean);
+    function renderSeasAgreeChip(dcp, dep) {
+      const el = elSeasAgree;
+      el.innerHTML = '';
+      el.className = 'stl-agree';
+      el.title = '';
+      if (!cmpOn) { el.style.display = 'none'; return; }
+      el.style.display = '';
+      const txt = mk('span');
+      el.append(mk('span', 'stl-agree__dot'), txt);
+      if (!cmpLoaded) { txt.textContent = 'Comparing methods…'; return; }
+      const s = seasAgreementFor(curType(), dcp, dep);
+      if (s.level === 'na') {
+        el.classList.add('stl-agree--na');
+        txt.textContent = s.n < AGREE_MIN_METHODS ? `Season: ${s.n} of ${CMP_METHODS.length} methods (needs ${AGREE_MIN_METHODS})` : `Season: no score (${s.why})`;
+      } else {
+        el.classList.add(`stl-agree--${s.level}`);
+        txt.textContent = `Season: ${AGREE_WORDS[s.level].toLowerCase()} · ${s.n}/${CMP_METHODS.length}` +
+          (s.peakOff || s.lowOff ? ` · ${s.peakOff ? 'peak' : 'low'} week differs` : '');
+        el.title = [`Methods compared: ${s.names.join(', ')}.`, ...seasDetail(s)].join('\n');
+      }
+      el.appendChild(makeInfo(AGREE_INFO, { left: true, label: 'About Compare methods' }));
+    }
     function renderAgreeChip(dcp, dep, infPct) {
       elAgree.innerHTML = '';
       elAgree.className = 'stl-agree';
@@ -3361,8 +3473,11 @@ function monthStartWeeks(isoYear) {
         elAgree.appendChild(makeInfo(AGREE_INFO, { left: true, label: 'About Compare methods' }));
         return;
       }
-      const words = { ok: 'Methods agree', mid: 'Methods partly agree', bad: 'Methods disagree' };
-      elAgree.classList.add(`stl-agree--${a.level}`);
+      const words = AGREE_WORDS;
+      const sa = seasAgreementFor(curType(), dcp, dep);
+      const seasWorse = sa.level !== 'na' && LEVEL_RANK[sa.level] > LEVEL_RANK[a.level];
+      const overall = seasWorse ? sa.level : a.level;   // worse of trend and season
+      elAgree.classList.add(`stl-agree--${overall}`);
       let inf = '', infLong = '';
       if (infPct != null && Math.abs(infPct) >= 0.005) {
         const ratio = Math.abs(infPct) / Math.max(a.score, 1e-9);
@@ -3374,7 +3489,7 @@ function monthStartWeeks(isoYear) {
             : `The influence (${fmtPct(infPct)}) is smaller than the method spread (${pct(a.score)}): the data cannot confirm or reject it.`;
       }
       const nEx = cmpExcluded.size;
-      txt.textContent = `${words[a.level]} · ${a.n}/${total}${nEx ? ` (${nEx} excluded)` : ''}${inf ? ` · ${inf}` : ''}`;
+      txt.textContent = `${words[overall]}${seasWorse ? ' (season)' : ''} · ${a.n}/${total}${nEx ? ` (${nEx} excluded)` : ''}${inf ? ` · ${inf}` : ''}`;
       elAgree.title = [
         `Methods compared: ${a.names.join(', ')}.`,
         nEx ? `Excluded by you: ${CMP_METHODS.filter(s => cmpExcluded.has(stlSuffix(s))).map(stlShort).join(', ')}.` : '',
@@ -3382,6 +3497,8 @@ function monthStartWeeks(isoYear) {
         `Green below ${pct(AGREE_GREEN)}, red above ${pct(AGREE_RED)}.`,
         a.odd ? `Most of the difference comes from ${a.odd}.` : '',
         a.short ? 'Less than 2 years of history: never shown as fully agreeing.' : '',
+        `Trend alone: ${words[a.level].toLowerCase()}.`,
+        ...(sa.level !== 'na' ? [`Season alone: ${words[sa.level].toLowerCase()}.`, ...seasDetail(sa)] : []),
         infLong,
       ].filter(Boolean).join('\n');
       elAgree.appendChild(makeInfo(AGREE_INFO, { left: true, label: 'About Compare methods' }));
@@ -3391,8 +3508,13 @@ function monthStartWeeks(isoYear) {
       'The history can be split into trend and season in five different ways (the options in the Decomposition box). ' +
       'If they all draw about the same trend, you can trust it. If they draw different trends, the data does not clearly ' +
       'show what is happening, and influences should be judged with care.<br><br>' +
-      '<b>On the chart:</b> the <b>green shaded area</b> goes from the lowest to the highest trend of the methods; ' +
-      'narrow is good. The <b>dotted dark-green line</b> is the middle one of them.<br><br>' +
+      '<b>On the charts:</b> the <b>green shaded area</b> goes from the lowest to the highest line of the methods ' +
+      '(trend on the Time Series chart, yearly pattern on the Weekly Seasonality chart); narrow is good. ' +
+      'The <b>dotted dark-green line</b> is the middle one of them.<br><br>' +
+      '<b>Season label</b> (Weekly Seasonality chart): do the methods draw the same yearly pattern? ' +
+      `Agree when they differ by less than ${Math.round(AGREE_SEAS_GREEN * 100)} points in most weeks, ` +
+      `disagree above ${Math.round(AGREE_SEAS_RED * 100)} points, or when they don’t agree on the busiest or quietest week of the year. ` +
+      'The Time Series label shows the worse of trend and season.<br><br>' +
       '<b>The label:</b> how far apart the trends are over the last 12 weeks, compared with the size of the series. ' +
       `<b style="color:#4ade80">Agree</b> below ${Math.round(AGREE_GREEN * 100)}%, ` +
       `<b style="color:#fbbf24">partly</b> up to ${Math.round(AGREE_RED * 100)}%, <b style="color:#f87171">disagree</b> above that. ` +
@@ -3403,11 +3525,11 @@ function monthStartWeeks(isoYear) {
     function setCompare(on) {
       cmpOn = on;
       saveTsOpts();
-      if (!on) { renderTs(); return; }
-      renderTs();   // shows "Comparing methods…" until loaded
-      loadCmp().then(() => { if (modalEl.isConnected && cmpOn) renderTs(); });
+      if (!on) { rerenderCmp(); return; }
+      rerenderCmp();   // shows "Comparing methods…" until loaded
+      loadCmp().then(() => { if (modalEl.isConnected && cmpOn) rerenderCmp(); });
     }
-    if (cmpOn) loadCmp().then(() => { if (modalEl.isConnected && cmpOn) renderTs(); });
+    if (cmpOn) loadCmp().then(() => { if (modalEl.isConnected && cmpOn) rerenderCmp(); });
     // Runs every missing setting one after the other; each is cached and added to the band as soon as it is done
     async function runMissing(status) {
       if (recalcBusy) return;
@@ -3424,7 +3546,7 @@ function monthStartWeeks(isoYear) {
           cmpData.set(stlSuffix(s), slimResult(next));
           agreeMemo.clear();
           if (!modalEl.isConnected) return;
-          if (cmpOn) renderTs();
+          if (cmpOn) rerenderCmp();
         } catch (e) {
           console.error('[RM AI] Run missing failed', stlShort(s), e);
           fails.push(`${stlShort(s)}: ${describeJobError(e)}`);
@@ -6109,8 +6231,10 @@ function dcpWeekSegments(dcp = elDcp.value) {
         const r = drawSeas(seasCanvas, modalEl.querySelector('#seas-note'), dcp, dep);
         subEl.textContent = r.d && !r.d.error ? `— ${typeTag()}DCP ${dcp} · ${depLabel(dep)} · ${scaleMode}` : '';
         chartSeas = r.chart || null;
+        renderSeasAgreeChip(dcp, dep);
         return;
       }
+      elSeasAgree.style.display = 'none';   // chip: single series only (the band is drawn on every chart)
       const list = multiList(seasCanvas, true);
       const pairs = expandPairs();
       subEl.textContent = expandMode === 'deps'
@@ -6185,7 +6309,9 @@ function dcpWeekSegments(dcp = elDcp.value) {
             { label: 'Forecast Derived', data: fcMeanArr, borderColor: 'rgb(254, 85, 87)',
               backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 1 },
             { label: 'Influenced Derived', data: infMeanArr, borderColor: 'rgb(148, 92, 249)',
-              backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 2 }
+              backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 2 },
+            // Compare methods: band + median of the methods' Historical Mean (lower edge first: the band fills to it)
+            ...(cmpOn ? buildSeasMethodBand(dcp, dep, weeks) : [])
           ]
         },
         options: {
@@ -6199,14 +6325,14 @@ function dcpWeekSegments(dcp = elDcp.value) {
               position: 'top',
               labels: {
                 usePointStyle: true, boxWidth: 8,
-                filter: (item) => !item.text.includes('Hist lower') && !item.text.includes('Hist upper')
+                filter: (item) => !item.text.includes('Hist lower') && !item.text.includes('Hist upper') && item.text !== 'Method range lower'
               }
             },
             tooltip: {
               enabled: seasTips,
               filter: (ctx) => {
                 const lbl = ctx.dataset.label;
-                return !lbl.includes('Hist lower') && !lbl.includes('Hist upper');
+                return !lbl.includes('Hist lower') && !lbl.includes('Hist upper') && lbl !== 'Method range lower';
               }
             }
           },
@@ -8931,6 +9057,9 @@ function renderTriage() {
   const AGREE_RED = 0.12;           // above this → methods disagree
   const AGREE_MIN_METHODS = 3;      // fewer methods → no band, no score
   const AGREE_SHORT_DAYS = 730;     // less history than this → best verdict is "partly agree"
+  const AGREE_SEAS_GREEN = 0.03;    // season: P90 spread of the relative weekly effect below 3 points → agree
+  const AGREE_SEAS_RED = 0.08;      // above 8 points → disagree
+  const AGREE_PEAK_TOL_WEEKS = 2;   // peak / low week may differ by this many ISO weeks between methods
   const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, stl_extend: false, seasonal_method: 'stl' });
   function normStl(o) {
     const str = o?.seasonal_method === 'str';
