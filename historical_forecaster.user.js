@@ -1,25 +1,184 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.26.0
+// @version      0.38.1
 // @description  Validate System Forecasts (Alpha + Lambda) with the STL/YoY engine running locally in the browser (no external server)
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
-// @require      https://cdnjs.cloudflare.com/ajax/libs/alasql/4.6.6/alasql.min.js
-// @require      https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/alasql/4.23.5/alasql.min.js
+// @require      https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js
 // @require      https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js
-// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/rm-local-engine.js
+// @require      https://cdn.jsdelivr.net/npm/date-holidays@3/dist/umd.min.js
+// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/stR.js?v=1.4.0
+// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/rm-local-engine.js?v=1.4.0
+// @require      https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/rm-parquet-sp.js?v=1.0.0
 // @downloadURL  https://github.com/gmartins-tp/scripts/raw/refs/heads/main/historical_forecaster.user.js
 // @updateURL    https://github.com/gmartins-tp/scripts/raw/refs/heads/main/historical_forecaster.user.js
 // @noframes
 // @grant unsafeWindow
 // @grant GM_deleteValue
 // @grant GM_listValues
+// @grant GM_getValue
+// @grant GM_setValue
+// @grant GM_xmlhttpRequest
+// @grant GM_registerMenuCommand
+// @grant GM_info
+// @connect tapnet.sharepoint.com
+// @connect esm.sh
+// @connect cdn.jsdelivr.net
+// @connect huggingface.co
+// @connect hf.co
+// @connect raw.githubusercontent.com
 // ==/UserScript==
 
 // ─── STL / YoY Visualiser ───────────────────────────────────────────────────
+// 0.38.1 (Local)
+//  - Update check reads one small file, engine/version.json {"latest", "min", "message"} (replaces min-version.json);
+//    if it is missing, the published script's @version is read as before.
+//  - A min above the published version is not enforced (no lockout when version.json is pushed before the script).
+//  - Version compare ignores a leading 'v' and spaces. Clock moved back no longer stops the checks.
+//  - No successful check for 7 days (UPDATE_OFFLINE_GRACE_DAYS) → red banner, AI button disabled until a check succeeds.
+//
+// 0.38.0 (Local)
+//  - Update check: on page load (max every 30 min) reads the @version of the published script; newer → banner with
+//    "Update now" (× = remind in 8 h). Optional engine/min-version.json {"min": "x.y.z", "message": "…"}: an installed
+//    version below min gets a red banner that cannot be closed and the AI button is disabled. Menu: "Check for updates now".
+//
+// 0.37.0 (Local)
+//  - Parquet → SharePoint export moved to rm-parquet-sp.js (new @require, defines RMParquetSP). Same behaviour and
+//    files; settings now in PARQUET_SP_CONFIG. Needs rm-parquet-sp.js 1.0.x.
+//  - Libraries now load from the engine/ folder of github.com/gmartins-tp/scripts, pinned with ?v=.
+//
+// 0.36.0 (Local)
+//  - STL settings › Seasonal fit has a third option: STR (AutoSTRAsync). The two yearly stages (daily period 365,
+//    weekly period 52) are fitted with stR.AutoSTRAsync (Seasonal-Trend decomposition using Regression, lambdas by
+//    cross-validation) instead of STL. Works with End extension. Slower than STL; a series where STR fails uses STL.
+//    Needs stR.js (new @require, before the engine) and rm-local-engine.js 1.4.x. Cache suffix '_str'.
+//
+// 0.35.0 (Local)
+//  - Auto YoY pattern now comes straight from the Weekly Seasonality chart's Historical Mean (same series, same
+//    ISO week, same scale as the chart's Absolute / Relative toggle):
+//      Absolute: forecast = trend forecast + Historical Mean of the ISO week
+//      Relative: forecast = trend forecast × (1 + Historical Mean of the ISO week)
+//    Read back the engine's way (÷ weekday factor − trend forecast, mean per ISO week), the amber line gives exactly the
+//    blue Historical Mean. Amber band = Historical Mean ± 1σ (the blue band; hidden when the chart hides it).
+//    ALL uses the ALL series' own table, like the chart. No holiday alignment (the chart has none either).
+//  - The Absolute / Relative toggle also redraws the Time Series.
+//  - Removed: median of up to 3 years and its settings (YOY_MAX_YEARS / YOY_ONE_YEAR_SHRINK).
+//
+// 0.34.0 (Local)
+//  - Auto YoY pattern simplified: forecast = trend forecast × median of up to 3 past-year ratios
+//    (actual ÷ weekday factor ÷ historical trend, holiday-aligned, else nearest same weekday). Missing years are skipped
+//    (2 years → their average; 1 year → ratio shrunk halfway to 1; none → no point). Amber band only where ≥ 2 years.
+//  - Removed: additive vs multiplicative backtest, Adaptive option (year weights, recent-gap carry-over, 8-week check)
+//    and their YOY_A_* / YOY_B_* settings. New settings: YOY_MAX_YEARS / YOY_ONE_YEAR_SHRINK.
+//
+// 0.33.0 (Local)
+//  - STL settings in the header bar of the viewer: Seasonal fit (Line = seasonal_deg 1, as before; Flat = seasonal_deg 0)
+//    and End extension (forecast/backcast both ends before the yearly STL, then cut off). They act on the two yearly
+//    STL stages only (daily STL period 365, weekly STL 52). ⟳ Recalculate runs Alpha + Lambda again on the same rows
+//    (no new download) and reopens the viewer. The choice is saved (GM key hf_stl_settings) and used by the next runs;
+//    each setting has its own cache entry, so switching back to a cached setting opens instantly.
+//    Needs rm-local-engine.js 1.2.x.
+//
+// 0.32.1 (Local)
+//  - ✨ Ask AI: three more lookups the model can call — deviations (forecast weeks outside the historical normal of their
+//    ISO week, trend removed, all series), clusters (Week Clusters maths: where the influence changes a week's Lambda/Alpha
+//    group, and forecast weeks in a group that is rare for that week in past years) and demand_profile (DCP Demand Profile
+//    for one departure week / dates, or a scan for DCPs outside the historical range). ⚡ Brief me adds deviations.
+//
+// 0.32.0 (Local)
+//  - New tab ✨ Ask AI (TEST): a conversation about the loaded market. The local model picks lookups coded in the script
+//    (priorities, one series, one week, by departure time, by DCP, holidays, quality), the script runs them, and the model
+//    answers with the places to act first and what to do. ⚡ Brief me = priorities + holiday weeks in one go.
+//    Series in answers open the series; weeks ask a follow-up; follow-up suggestions; Stop; 👍/👎 in the test log.
+//  - Qwen models load with an 8k context window. The AI test log has a "question" column.
+//
+// 0.31.0 (Local)
+//  - Influence Triage: ✨ local AI assistant (TEST). WebLLM runs a small model on the graphics card (WebGPU); nothing leaves
+//    the browser. ✨ Explain on a row sends the script's fact sheet (influence, z per week, verdict, quality, holidays,
+//    other metric) and shows keep / review / reduce with reasons; numbers not in the facts are flagged ⚠.
+//    👍/👎 + "Export test log" (CSV) to compare with your own decisions. Model choice and language are remembered.
+//
+// 0.30.9 (Local)
+//  - DCP Demand Profile: LAMBDA / ALPHA label (light grey) and the series-quality strip on one line.
+//
+// 0.30.8 (Local)
+//  - Time Series ⚙: borderless gear icon; the options box opens to the left of the cog and is kept inside the window
+//    (no longer cut by the chart box).
+//
+// 0.30.7 (Local)
+//  - Time Series: Weighted average, Auto YoY pattern, Adaptive and Holidays moved into a ⚙ options popup.
+//    The choices are saved in Tampermonkey storage (GM_setValue, key hf_ts_options) and reused next time.
+//
+// 0.30.6 (Local)
+//  - DCP Demand Profile: one shared legend above the Lambda and Alpha charts; a click shows/hides that line in both.
+//
+// 0.30.5 (Local)
+//  - DCP Demand Profile: Lambda and Alpha charts shown together (65% height each); no Analysis Type selector on this tab.
+//  - DCP Demand Profile: Departure Time moved between "Departure dates" and "Scale"; dates, departure time and scale drive both charts.
+//
+// 0.30.4 (Local)
+//  - DCP Demand Profile: the Departure Week dropdown is replaced by a date-range calendar (weeks start on Monday).
+//    Click a start and an end day, the same day twice for one day, or the week number for that whole ISO week
+//    (★ = influenced forecast week). ◀ ▶ move the selection by its own length. One whole ISO week gives the same
+//    result as before (history = same ISO week in previous years); any other range compares with the same weekdays
+//    one, two, … years back. Values are the mean over the selected dates.
+// 0.30.3 (Local)
+//  - Time Series: legend removed from the top of the chart. A 'Variables' button (status strip, before 'How to read
+//    this') opens a list of every line/dot series with a checkbox to show or hide it, plus Show all / Hide all.
+//    Choices apply to every Time Series chart (also expand mode) and are kept when the DCP / departure changes.
+// 0.30.2 (Local)
+//  - Weekly seasonality: Forecast Derived line drawn on top of Influenced Derived.
+// 0.30.1 (Local)
+//  - SharePoint Parquet files are now ZSTD-compressed (was Snappy). Compressor: @bokuweb/zstd-wasm (ESM + wasm,
+//    loaded at run time, checked with a round trip). If it cannot load, the file is still saved with Snappy and the
+//    toast says so. Toast and menu test show the codec. Settings: PARQUET_CODEC / ZSTD_LEVEL / ZSTD_*_URL.
+//  - ES modules are linked from their downloaded text first (native import second): no more CSP errors on PROS.
+// 0.30.0 (Local)
+//  - Each run that downloads data saves the unified CSV (all DCPs / POS / columns) as Parquet to SharePoint:
+//    SP_FOLDER/{origin}_{destination}_{YYYY-MM-DD}.parquet, only if not there yet. Writer: hyparquet-writer (ESM,
+//    loaded at run time). Types: DATE, INT32, DOUBLE, STRING (codes keep leading zeros). Tampermonkey menu has a
+//    3-row test. Settings: SP_* / PARQUET_LIB_URL.
+// 0.29.1 (Local)
+//  - Holiday markers: moving holidays (Easter-based, nth weekday, lunar) get a circle around the triangle; popup says so.
+// 0.29.0 (Local)
+//  - Time Series: holiday markers along the top (POS calendar from date-holidays), history filled / future outlined.
+//    Colour = relevance read from the series (peak of actual vs trend near the holiday vs the 3 weeks around it,
+//    median over past years). Hover → dates, relevance and per-year peak. Tick 'Holidays'. Settings: HOL_MARK_*.
+// 0.28.1 (Local)
+//  - Adaptive YoY › year weights now work with under 3 years of history (the 3-year sign test could never run on
+//    PROS data). 2-year test: latest year vs the one before, shuffle test of the week-by-week gap (p < 0.01 and gap ≥ 3×
+//    week-to-week noise). Legend shows the test result when it does not trigger. Settings: YOY_A2_*.
+// 0.28.0 (Local)
+//  - Auto YoY pattern › Adaptive (on by default): A = past years weighted by how well they match the latest year, only
+//    when the change is significant (sign test) or older years drift; years before an engine regime shift ~0.
+//    B = recent gap (last 4 weeks vs trend + pattern) carried into the first forecast days, fading at the speed learnt
+//    from the series' history. Legend shows weights, gap and a check on the last 8 weeks. Settings: YOY_A_* / YOY_B_*.
+//  - Legend text fixed ('pattern(… ;;').
+// 0.27.3 (Local)
+//  - Highlight weekday: Trend / Trend Forecast now come from the engine run again on that weekday's rows only
+//    (once per type and weekday, in the background; status next to the selector). No more rescaling.
+//  - Results keep the engine input rows (cache version v15: older cached results are recalculated once).
+// 0.27.2 (Local)
+//  - Time Series › Highlight weekday: also plots that weekday's own lines: Trend and Trend Forecast
+//    and dashed smoothed Actual / System Forecast (same method, that weekday only, window in weeks).
+// 0.27.1 (Local)
+//  - Fix: automatic Path choice (no Path filter) now uses the POS, passenger type, compartment and day-of-week filters.
+//  - Fix: opening a new result / leaving the page cleans up the previous window (charts, observers, listeners, pop-out).
+//  - Fix: demand curves with several Paths selected (lambdas added up instead of an error); errors shown in the popup.
+//  - Fix: backend dates read one way everywhere (UTC midnight, time part ignored).
+//  - Fix: YoY line uses the same 'same day last year' rule as hover marks and the demand popup.
+//  - Fix: Esc-to-stop-drawing listener no longer piles up; works in the pop-out window.
+//  - Fix: implied P0 ≤ 0 ignored; P0 spread check guarded.
+//  - Quadrant: points drawn on one canvas with one hover listener (was one SVG circle + 2 listeners per point).
+//  - Fix: window drag ends on pointer cancel / lost capture.
+// 0.27.0 (Local)
+//  - Holidays now come from the date-holidays library (@require), replacing the hand-written HOLIDAY_DEFS list.
+//    Any POS country the library knows gets a calendar (public + bank holidays). Influence windows are set by rule kind
+//    (Easter, Easter-based, nth weekday, fixed date, lunar) in HOL_WIN. If the library does not load: no holiday alignment.
 // 0.26.0 (Local)
-//  - The STL/YoY engine moved out of this file to rm-local-engine.js, loaded with @require
+//  - The STL/YoY engine moved out of this file to rm-local-engine.js in github.com/gmartins-tp/scripts, loaded with @require
 //    Engine and results unchanged. This file keeps a small adapter (runLocalJob).
 // 0.25.1 (Local)
 //  - Engine about a third faster (STL loops), results unchanged (bit-identical to 0.25.0).
@@ -179,7 +338,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.26.0-local';
+  const UI_VERSION = '0.38.1-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -189,8 +348,11 @@
   const CLIPPED_CAUTION_SHARE  = 0.05;   // the backend always clips ~2% by design
   const SMOOTH_WINDOW_DAYS     = 8;     // centred mean on the time-series chart
   const SMOOTH_PASS2_DAYS = 4; // 2nd pass over the mean; 0 = off
+  // Highlight weekday lines: one observation per week, so the smoothing window is this many times wider
+  // (same number of observations per window as the all-days lines: 8 days → 8 weeks, 4 days → 4 weeks)
+  const WEEKDAY_WINDOW_SCALE = 7;
 
-  const ENABLE_DEMAND_POPUP = false;   // true = click a Time Series day to open the demand curves popup
+  const ENABLE_DEMAND_POPUP = true;   // true = click a Time Series day to open the demand curves popup
   const WCLU_MIN_DAYS = 2;                               // week clusters: min observed days in a cell (calendar week)
   const WCLU_MIN_DAYS_POOLED = 3;                        // week clusters: min observed days in a cell (week of year)
   const FUZZY_BAND_MIN = 0.15;                           // fuzzy cells: groups below this share are not drawn
@@ -333,6 +495,8 @@
   }
   function parseDateUsingFormat(v,f){const p=String(v??'').trim().split(/[T\s]/)[0],q=f.endsWith('/')?'\\/':'-',m=f==='YMD8'?p.match(/^(\d{4})(\d{2})(\d{2})$/):p.match(new RegExp(`^(\\d{1,4})${q}(\\d{1,2})${q}(\\d{1,4})$`));if(!m)return null;if(f.startsWith('YMD'))return ymd(m[1],m[2],m[3]);if(f.startsWith('DMY'))return ymd(m[3],m[2],m[1]);return ymd(m[3],m[1],m[2]);}
   function normDate(v){const s=String(v??'').trim(),m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);return m?ymd(m[1],m[2],m[3]):null;}
+  // Backend date ('YYYY-MM-DD…', any time part ignored) → UTC midnight in ms (NaN if unreadable)
+  function dayMs(v) { const d = normDate(v); return d ? Date.parse(d + 'T00:00:00Z') : NaN; }
   function shiftDate(dateStr, days) {
     const d = new Date(dateStr + 'T00:00:00Z');
     d.setUTCDate(d.getUTCDate() + days);
@@ -371,7 +535,8 @@
   function impliedP0(alpha, dAlpha, lambda) {
     if (!(alpha > 0) || !(dAlpha > 0) || !(lambda > 0)) return null;
     if (dAlpha >= lambda * (1 - DEMAND_CAP_TOL)) return null;   // capped: P0 not recoverable
-    return alpha * (1 - Math.log(lambda / dAlpha));
+    const p0 = alpha * (1 - Math.log(lambda / dAlpha));
+    return p0 > 0 ? p0 : null;                                  // P0 ≤ 0 is not a price
   }
 
   // One P0 shared by every curve of the popup = median of the recoverable ones.
@@ -405,7 +570,12 @@
     let minDate = null, maxDate = null;
     if (!demand || !Array.isArray(demand.rows)) return { idx, minDate, maxDate };
     const all = new Map();
-    for(const [date,dep,dcp,el,eli,rawDate] of demand.rows){const r={el:+el||0,eli:+eli||0,a:0,ai:0,rawDate},rk=`${date}|${dep}|${dcp}`;if(idx.has(rk))throw Error(`Duplicate demand key ${rk}`);idx.set(rk,r);
+    for(const [date,dep,dcp,el,eli,rawDate] of demand.rows){const r = { el: +el || 0, eli: +eli || 0, a: 0, ai: 0, rawDate }, rk = `${date}|${dep}|${dcp}`;
+      // Several Paths selected → one row per Path for the same date/dep/DCP: lambdas add up
+      const prev = idx.get(rk);
+      // (influenced falls back to system per Path, as for a single row)
+      if (prev) { prev.eli = (prev.eli > 0 ? prev.eli : prev.el) + (r.eli > 0 ? r.eli : r.el); prev.el += r.el; }
+      else idx.set(rk, { ...r });
       if (!minDate || date < minDate) minDate = date;
       if (!maxDate || date > maxDate) maxDate = date;
       const k = `${date}|ALL|${dcp}`;
@@ -602,84 +772,118 @@
     return { year, week };
   }
 
-  // ── Holidays: PT, BR, US, ES, UK, FR ─────────────────────────────────────
+  // ── Holidays: from the date-holidays library (any POS country it knows) ──
   // Used to compare like with like across years: a forecast day/week near a holiday is matched with the same
   // holiday in past years (same offset from it) instead of the same ISO week / nearest weekday.
+  // The library (https://www.npmjs.com/package/date-holidays, loaded by @require) gives WHICH holidays apply and WHEN.
+  // This file only decides HOW FAR each one influences demand, from the kind of rule:
   //   d = [days before, days after] of influence (day matching) · w = [first, last] week offset vs the holiday's
   //   week (week matching; null = fixed-date holiday, its ISO week barely moves so weeks are not re-keyed).
-  const HOL_COUNTRIES = ['PT', 'BR', 'US', 'ES', 'UK', 'FR'];
   const HDAY = 86400000;
-  function easterUTC(y) {                                        // Gregorian computus (Meeus/Jones/Butcher)
-    const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4;
-    const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
-    const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
-    const mo = Math.floor((h + l - 7 * m + 114) / 31), da = ((h + l - 7 * m + 114) % 31) + 1;
-    return Date.UTC(y, mo - 1, da);
-  }
-  const nthDow = (y, mon, dow, n) => {                           // dow Mon = 0 · n > 0: n-th · n = −1: last
-    if (n > 0) { const f = Date.UTC(y, mon, 1); return f + (((dow - (new Date(f).getUTCDay() + 6) % 7) + 7) % 7 + 7 * (n - 1)) * HDAY; }
-    const l = Date.UTC(y, mon + 1, 0); return l - ((((new Date(l).getUTCDay() + 6) % 7) - dow + 7) % 7) * HDAY;
+  const HOL_TYPES = new Set(['public', 'bank']);                  // library holiday types that count
+  const HOL_LANG = 'en';                                          // holiday names in tooltips
+  const HOL_LIB = (() => {
+    try {
+      const H = typeof Holidays !== 'undefined' ? Holidays : (typeof window !== 'undefined' ? window.Holidays : undefined);
+      const C = H && (H.default || H);
+      return typeof C === 'function' ? C : null;
+    } catch { return null; }
+  })();
+  if (!HOL_LIB) console.warn('[RM AI] date-holidays not loaded: no holiday alignment. Check its @require line.');
+  const HOL_KNOWN = (() => { try { return HOL_LIB ? new HOL_LIB().getCountries('en') || {} : {}; } catch { return {}; } })();
+  // Influence windows by rule kind (tune here). Easter −3 … +1 (Holy Thursday … Easter Monday) merge into one 'easter'.
+  const HOL_EASTER_CORE = [-3, 1];
+  const HOL_WIN = {
+    easter:     { d: [9, 8], w: [-1, 1] },
+    easterMon:  { d: [3, 1], w: [-1, 0] },                        // Whit Monday, Carnival Monday …
+    easterTue:  { d: [4, 1], w: [0, 0] },                         // Carnival (Shrove Tuesday)
+    easterThu:  { d: [1, 3], w: [0, 0] },                         // Ascension, Corpus Christi (long weekend)
+    easterOther:{ d: [1, 1], w: [0, 0] },
+    dowMon:     { d: [3, 0], w: [-1, 0] },                        // 'nth monday in …' (MLK, Labor Day, UK bank hols)
+    dowThu:     { d: [2, 4], w: [0, 0] },                         // Thanksgiving
+    dowOther:   { d: [1, 1], w: [0, 0] },
+    lunar:      { d: [1, 1], w: [0, 0] },                         // Islamic / Hebrew / Chinese calendar holidays
+    fixed:      { d: [0, 0], w: null },
   };
-  const fixedDay = (mon, day) => y => Date.UTC(y, mon, day);
-  const ALL6 = HOL_COUNTRIES;
-  const HOLIDAY_DEFS = [
-    // moving (week re-keying + day matching); order = priority when two overlap
-    { id: 'easter',      name: 'Easter',             c: ALL6,                 at: y => easterUTC(y),            d: [9, 8], w: [-1, 1] },
-    { id: 'carnival',    name: 'Carnival',           c: ['PT', 'BR'],         at: y => easterUTC(y) - 47 * HDAY, d: [4, 1], w: [0, 0] },
-    { id: 'ascension',   name: 'Ascension',          c: ['FR'],               at: y => easterUTC(y) + 39 * HDAY, d: [1, 3], w: [0, 0] },
-    { id: 'whit',        name: 'Whit Monday',        c: ['FR'],               at: y => easterUTC(y) + 50 * HDAY, d: [3, 1], w: [-1, 0] },
-    { id: 'corpus',      name: 'Corpus Christi',     c: ['PT', 'BR'],         at: y => easterUTC(y) + 60 * HDAY, d: [1, 3], w: [0, 0] },
-    { id: 'mlk',         name: 'MLK Day',            c: ['US'],               at: y => nthDow(y, 0, 0, 3),       d: [3, 0], w: [-1, 0] },
-    { id: 'presidents',  name: "Presidents' Day",    c: ['US'],               at: y => nthDow(y, 1, 0, 3),       d: [3, 0], w: [-1, 0] },
-    { id: 'ukEarlyMay',  name: 'Early May bank hol.', c: ['UK'],              at: y => nthDow(y, 4, 0, 1),       d: [3, 0], w: [-1, 0] },
-    { id: 'lateMayMon',  name: 'Memorial / Spring bank hol.', c: ['US', 'UK'], at: y => nthDow(y, 4, 0, -1),     d: [3, 0], w: [-1, 0] },
-    { id: 'ukSummer',    name: 'Summer bank hol.',   c: ['UK'],               at: y => nthDow(y, 7, 0, -1),      d: [3, 0], w: [-1, 0] },
-    { id: 'labor',       name: 'Labor Day',          c: ['US'],               at: y => nthDow(y, 8, 0, 1),       d: [3, 0], w: [-1, 0] },
-    { id: 'thanksgiving', name: 'Thanksgiving',      c: ['US'],               at: y => nthDow(y, 10, 3, 4),      d: [2, 4], w: [0, 0] },
-    // fixed date (day matching only: the same date, whatever the weekday)
-    { id: 'newYear',     name: 'New Year',           c: ALL6,                 at: fixedDay(0, 1),   d: [1, 0], w: null },
-    { id: 'epiphany',    name: 'Epiphany',           c: ['ES'],               at: fixedDay(0, 6),   d: [0, 0], w: null },
-    { id: 'tiradentes',  name: 'Tiradentes',         c: ['BR'],               at: fixedDay(3, 21),  d: [0, 0], w: null },
-    { id: 'freedomPT',   name: 'Freedom Day',        c: ['PT'],               at: fixedDay(3, 25),  d: [0, 0], w: null },
-    { id: 'mayDay',      name: 'Labour Day (1 May)', c: ['PT', 'BR', 'ES', 'FR'], at: fixedDay(4, 1), d: [0, 0], w: null },
-    { id: 'veFR',        name: 'Victory Day',        c: ['FR'],               at: fixedDay(4, 8),   d: [0, 0], w: null },
-    { id: 'portugalDay', name: 'Portugal Day',       c: ['PT'],               at: fixedDay(5, 10),  d: [0, 0], w: null },
-    { id: 'july4',       name: 'Independence Day',   c: ['US'],               at: fixedDay(6, 4),   d: [0, 0], w: null },
-    { id: 'bastille',    name: 'Bastille Day',       c: ['FR'],               at: fixedDay(6, 14),  d: [0, 0], w: null },
-    { id: 'assumption',  name: 'Assumption',         c: ['PT', 'ES', 'FR'],   at: fixedDay(7, 15),  d: [0, 0], w: null },
-    { id: 'brIndep',     name: 'Independence Day (BR)', c: ['BR'],            at: fixedDay(8, 7),   d: [0, 0], w: null },
-    { id: 'republicPT',  name: 'Republic Day',       c: ['PT'],               at: fixedDay(9, 5),   d: [0, 0], w: null },
-    { id: 'oct12',       name: 'Hispanic Day / Aparecida', c: ['ES', 'BR'],   at: fixedDay(9, 12),  d: [0, 0], w: null },
-    { id: 'allSaints',   name: 'All Saints',         c: ['PT', 'ES', 'FR'],   at: fixedDay(10, 1),  d: [0, 0], w: null },
-    { id: 'allSouls',    name: 'All Souls',          c: ['BR'],               at: fixedDay(10, 2),  d: [0, 0], w: null },
-    { id: 'nov11',       name: 'Armistice / Veterans Day', c: ['FR', 'US'],   at: fixedDay(10, 11), d: [0, 0], w: null },
-    { id: 'brRepublic',  name: 'Republic Day (BR)',  c: ['BR'],               at: fixedDay(10, 15), d: [0, 0], w: null },
-    { id: 'blackConsc',  name: 'Black Consciousness', c: ['BR'],              at: fixedDay(10, 20), d: [0, 0], w: null },
-    { id: 'restorPT',    name: 'Restoration of Independence', c: ['PT'],      at: fixedDay(11, 1),  d: [0, 0], w: null },
-    { id: 'constES',     name: 'Constitution Day',   c: ['ES'],               at: fixedDay(11, 6),  d: [0, 0], w: null },
-    { id: 'immaculate',  name: 'Immaculate Conception', c: ['PT', 'ES'],      at: fixedDay(11, 8),  d: [0, 0], w: null },
-    { id: 'christmas',   name: 'Christmas',          c: ALL6,                 at: fixedDay(11, 25), d: [1, 1], w: null },
-    { id: 'boxing',      name: 'Boxing Day',         c: ['UK'],               at: fixedDay(11, 26), d: [0, 0], w: null },
-  ];
-  // Holiday calendar = the POS of the loaded data (one POS is required). POS codes outside the six → no holidays.
-  const POS_ALIAS = { GB: 'UK' };
+  // Time Series holiday markers: relevance = biggest peak/dip of actual vs trend (3-day mean, weekday-adjusted) near the
+  // holiday, measured against the 3 weeks before and after it (median level, robust spread). Median over past years.
+  const HOL_MARK_NEAR = 4;           // days added to each side of the holiday's influence window to look for the peak
+  const HOL_MARK_BASE = 21;          // days each side (outside that) used as the normal level and spread
+  const HOL_MARK_HIGH = 4.5;         // peak ≥ 4.5× normal spread → high relevance
+  const HOL_MARK_MID = 3;            // ≥ 3× → medium; below → low (the largest of ~10 noisy days often reaches 2–2.5×)
+  const HOL_MARK_MERGE = 2;          // holidays this many days apart or less share one marker (Christmas + Boxing Day)
+  const HOL_FIXED_WIN = { '01-01': [1, 0], '12-25': [1, 1] };     // fixed dates with a wider day window
+  const DOW_RX = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/;
+  // One library holiday → { id (stable across years), anchor t (UTC ms), d, w, rank } or null
+  function holClassify(h) {
+    const rule = String(h.rule || '').toLowerCase().trim();
+    const day = String(h.date || '').slice(0, 10);
+    const t = Date.UTC(+day.slice(0, 4), +day.slice(5, 7) - 1, +day.slice(8, 10));
+    if (!Number.isFinite(t)) return null;
+    const core = rule.split(/\s+(?:if|and if|since|prior to|in (?:even|odd) years|every)\b/)[0].trim();
+    const em = /^(easter|orthodox)(?:\s+([+-]?\d+))?\b/.exec(core);
+    if (em) {
+      const off = em[2] ? +em[2] : 0;
+      if (off >= HOL_EASTER_CORE[0] && off <= HOL_EASTER_CORE[1])
+        return { id: em[1] === 'easter' ? 'easter' : 'orthodoxEaster', name: em[1] === 'easter' ? 'Easter' : 'Orthodox Easter',
+                 t: t - off * HDAY, ...HOL_WIN.easter, rank: 0 };
+      const dow = (new Date(t).getUTCDay() + 6) % 7;              // Mon = 0
+      const win = dow === 0 ? HOL_WIN.easterMon : dow === 1 ? HOL_WIN.easterTue : dow === 3 ? HOL_WIN.easterThu : HOL_WIN.easterOther;
+      return { id: `${em[1]}${off > 0 ? '+' : ''}${off}`, t, ...win, rank: 1 };
+    }
+    const fm = /^(?:julian\s+)?(\d{2}-\d{2})\b/.exec(core);
+    if (fm && !DOW_RX.test(core)) return { id: `fix:${core}`, t, d: HOL_FIXED_WIN[fm[1]] || HOL_WIN.fixed.d, w: null, rank: 3 };
+    const dm = DOW_RX.exec(core);
+    if (dm) {
+      const win = dm[1] === 'monday' ? HOL_WIN.dowMon : dm[1] === 'thursday' ? HOL_WIN.dowThu : HOL_WIN.dowOther;
+      return { id: `dow:${core}`, t, ...win, rank: 2 };
+    }
+    return { id: `cal:${core}`, t, ...HOL_WIN.lunar, rank: 2 };    // lunar/other calendars: moves across years
+  }
+  // Holiday calendar = the POS of the loaded data (one POS is required). POS codes the library does not know → no holidays.
+  const POS_ALIAS = { UK: 'GB' };
   const posHolCountry = pos => {
     const c = String(pos ?? '').trim().toUpperCase();
     const k = POS_ALIAS[c] || c;
-    return HOL_COUNTRIES.includes(k) ? k : null;
+    return HOL_KNOWN[k] ? k : null;
   };
   let holCountries = new Set();
   const holMemo = new Map();
+  const holLibs = new Map();
   function setHolCountries(list) {
     holCountries = new Set(list);
     holMemo.clear();
   }
-  const holSig = () => HOL_COUNTRIES.filter(c => holCountries.has(c)).join(',');
+  const holSig = () => [...holCountries].sort().join(',');
   function holidaysInYear(y) {
     const k = `y|${y}|${holSig()}`;
     if (holMemo.has(k)) return holMemo.get(k);
-    const out = HOLIDAY_DEFS.filter(h => h.c.some(c => holCountries.has(c)))
-      .map(h => ({ id: h.id, name: h.name, t: h.at(y), d: h.d, w: h.w, y, cs: h.c.filter(c => holCountries.has(c)) }));
+    const byId = new Map();
+    for (const c of holCountries) {
+      let lib = holLibs.get(c);
+      if (lib === undefined) {
+        try { lib = HOL_LIB ? new HOL_LIB(c) : null; } catch (e) { console.warn('[RM AI] holidays for', c, e); lib = null; }
+        holLibs.set(c, lib);
+      }
+      let list = [];
+      try { list = lib ? lib.getHolidays(y, HOL_LANG) || [] : []; } catch (e) { console.warn('[RM AI] holidays', c, y, e); }
+      for (const h of list) {
+        if (h.substitute || !HOL_TYPES.has(h.type)) continue;     // substitute days follow their holiday
+        const x = holClassify(h);
+        if (!x) continue;
+        const prev = byId.get(x.id);
+        const dayStr = String(h.date || '').slice(0, 10);
+        if (prev) {                                               // e.g. Good Friday + Easter Monday → one 'easter'
+          if (!prev.cs.includes(c)) prev.cs.push(c);
+          if (!prev.days.some(z => z.date === dayStr)) prev.days.push({ date: dayStr, name: h.name });
+          continue;
+        }
+        byId.set(x.id, { id: x.id, name: x.name || h.name, t: x.t, d: x.d, w: x.w, y, rank: x.rank, cs: [c],
+                         days: [{ date: dayStr, name: h.name }] });
+      }
+    }
+    // order = priority when two overlap: Easter, other moving, fixed
+    const out = [...byId.values()].sort((a, b) => a.rank - b.rank || a.t - b.t);
     holMemo.set(k, out);
     return out;
   }
@@ -714,7 +918,7 @@
         if (!h.w) continue;
         const hMon = h.t - ((new Date(h.t).getUTCDay() + 6) % 7) * HDAY;
         const off = Math.round((monday - hMon) / (7 * HDAY));
-        if (off >= h.w[0] && off <= h.w[1]) { out = { key: `${h.id}${off >= 0 ? '+' : ''}${off}`, name: h.name, off }; break; }
+        if (off >= h.w[0] && off <= h.w[1]) { out = { key: `${h.id}${off >= 0 ? '+' : ''}${off}`, id: h.id, name: h.name, off }; break; }
       }
       if (out) break;
     }
@@ -722,18 +926,21 @@
     return out;
   }
   const EASTER_WEEKS = { '-1': 'Week before Holy Week', '0': 'Holy Week', '1': 'Easter week' };
-  const holWeekLabel = hk => !hk ? '' : hk.key.startsWith('easter') ? EASTER_WEEKS[String(hk.off)]
+  const holWeekLabel = hk => !hk ? '' : hk.id === 'easter' ? EASTER_WEEKS[String(hk.off)]
     : `${hk.name}${hk.off ? ` ${hk.off > 0 ? '+' : '−'}${Math.abs(hk.off)}w` : ''}`;
 
   // Groups every series of one (type, departure time) by DCP and ISO year-week.
   function buildCurveIndex(store, dep, dcps) {
     const byDcp = {};
     const forecastWeeks = new Map();
+    const fcDays = new Set();                 // departure dates with a system / influenced forecast (any DCP)
+    let minDate = null, maxDate = null;       // all dates with data (any DCP)
 
     for (const dcp of dcps) {
       const d = store[`dcp${dcp}_${dep}`];
       const groups = new Map();
-      byDcp[dcp] = { groups };
+      const days = new Map();                 // 'YYYY-MM-DD' → { act: [], sys: [], inf: [] }
+      byDcp[dcp] = { groups, days };
       if (!d || d.error) continue;
 
       const add = (dates, values, field) => {
@@ -747,8 +954,14 @@
           let g = groups.get(k);
           if (!g) { g = { year, week, act: [], sys: [], inf: [] }; groups.set(k, g); }
           g[field].push(v);
+          let dy = days.get(ds);
+          if (!dy) { dy = { act: [], sys: [], inf: [] }; days.set(ds, dy); }
+          dy[field].push(v);
+          if (!minDate || ds < minDate) minDate = ds;
+          if (!maxDate || ds > maxDate) maxDate = ds;
 
           if (field !== 'act') {
+            fcDays.add(ds);
             let fw = forecastWeeks.get(k);
             if (!fw) {
               fw = { key: k, year, week, minDate: ds, maxDate: ds, influenced: false };
@@ -776,7 +989,77 @@
 
     const weeks = [...forecastWeeks.values()]
       .sort((a, b) => (a.minDate < b.minDate ? -1 : a.minDate > b.minDate ? 1 : 0));
-    return { byDcp, weeks };
+    return { byDcp, weeks, fcDays, minDate, maxDate };
+  }
+
+  // ── Date-range selection for the DCP Demand Profile ──
+  const CURVE_DAY = 86400000;
+  const ymdOf = t => new Date(t).toISOString().slice(0, 10);
+  const addDaysYmd = (ds, n) => ymdOf(Date.parse(ds + 'T00:00:00Z') + n * CURVE_DAY);
+  const daysBetween = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / CURVE_DAY);
+  const mondayOf = ds => addDaysYmd(ds, -((new Date(ds + 'T00:00:00Z').getUTCDay() + 6) % 7));
+  // { from, to } that is exactly one ISO week (Mon–Sun) → { key, year, week }, else null
+  function curveSelWeek(sel) {
+    if (!sel || mondayOf(sel.from) !== sel.from || daysBetween(sel.from, sel.to) !== 6) return null;
+    const { year, week } = isoWeekYear(sel.from);
+    return { key: `${year}-${week}`, year, week };
+  }
+  function curveSelLabel(sel) {
+    if (!sel) return '';
+    const w = curveSelWeek(sel);
+    if (w) return `${w.year}-W${String(w.week).padStart(2, '0')} · ${sel.from} → ${sel.to}`;
+    if (sel.from === sel.to) return `${sel.from} (${weekdayOf(sel.from).slice(0, 3)})`;
+    return `${sel.from} → ${sel.to} (${daysBetween(sel.from, sel.to) + 1} days)`;
+  }
+  // Influenced = influenced forecast differs from the system forecast by > 1% on some DCP over the selected dates
+  function curveSelInfluenced(index, sel) {
+    return Object.values(index.byDcp).some(({ days }) => {
+      const sys = [], inf = [];
+      for (let ds = sel.from; ds <= sel.to; ds = addDaysYmd(ds, 1)) {
+        const e = days?.get(ds);
+        if (e) { sys.push(...e.sys); inf.push(...e.inf); }
+      }
+      if (!sys.length || !inf.length) return false;
+      const sv = arrMean(sys), iv = arrMean(inf);
+      return sv !== 0 && Math.abs(iv - sv) / Math.abs(sv) > 0.01;
+    });
+  }
+  // One DCP row for a date range. One whole ISO week → curveRow (same ISO week in previous years, as before).
+  // Other ranges: mean over the dates; history = same range moved to the same weekdays 1, 2, … years back.
+  function curveRowRange(index, dcp, sel) {
+    const wk = curveSelWeek(sel);
+    if (wk) return curveRow(index, dcp, wk);
+    const days = index.byDcp[dcp]?.days || new Map();
+    const collect = (from, to, field) => {
+      const out = [];
+      for (let ds = from; ds <= to; ds = addDaysYmd(ds, 1)) {
+        const e = days.get(ds);
+        if (e && e[field].length) out.push(...e[field]);
+      }
+      return out;
+    };
+    const mean = a => (a.length ? arrMean(a) : null);
+    const len = daysBetween(sel.from, sel.to);
+    const year0 = Number(sel.from.slice(0, 4));
+    const hist = [];
+    for (let y = 1; y <= 30; y++) {
+      const hFrom = homologousCalendarDate(sel.from, -y), hTo = addDaysYmd(hFrom, len);
+      if (!index.minDate || hTo < index.minDate) break;
+      const v = mean(collect(hFrom, hTo, 'act'));
+      if (v != null) hist.push({ year: year0 - y, value: v });
+    }
+    const vals = hist.map(h => h.value);
+    return {
+      dcp,
+      act: mean(collect(sel.from, sel.to, 'act')),
+      sys: mean(collect(sel.from, sel.to, 'sys')),
+      inf: mean(collect(sel.from, sel.to, 'inf')),
+      nYears: vals.length,
+      histMedian: vals.length ? arrMedian(vals) : null,
+      histMin: vals.length >= 2 ? Math.min(...vals) : null,
+      histMax: vals.length >= 2 ? Math.max(...vals) : null,
+      lastYear: hist.find(h => h.year === year0 - 1)?.value ?? null,
+    };
   }
 
   // One DCP row for the selected week: this year vs the same ISO week in previous years.
@@ -925,6 +1208,85 @@ const todayLinePlugin = {
 };
 
 
+// Holiday markers along the top of the Time Series plot; hover one for its details
+const HOL_MARK_COLORS = { high: '220, 38, 38', medium: '234, 88, 12', low: '148, 163, 184', unknown: '148, 163, 184' };
+const holidayMarksPlugin = {
+  id: 'holidayMarks',
+  markY: chart => chart.chartArea.top + 16,                 // below the 'Today' / 'Active Range' labels
+  afterEvent(chart, args) {
+    const items = chart.options?.plugins?.holidayMarks?.items;
+    if (!items?.length || !chart.chartArea) return;
+    const e = args.event, xs = chart.scales.x, y0 = holidayMarksPlugin.markY(chart);
+    let hit = null;
+    if (e.type !== 'mouseout' && e.y >= y0 - 4 && e.y <= y0 + 12) {
+      let bestD = 8;
+      for (const it of items) {
+        if (it.t < xs.min || it.t > xs.max) continue;
+        const dx = Math.abs(xs.getPixelForValue(it.t) - e.x);
+        if (dx < bestD) { bestD = dx; hit = it; }
+      }
+    }
+    if (hit !== (chart.$holHover || null)) { chart.$holHover = hit; args.changed = true; }
+  },
+  afterDatasetsDraw(chart) {
+    const items = chart.options?.plugins?.holidayMarks?.items;
+    const xs = chart.scales?.x, a = chart.chartArea;
+    if (!items?.length || !xs || !a) return;
+    const ctx = chart.ctx, y0 = holidayMarksPlugin.markY(chart), hov = chart.$holHover;
+    ctx.save();
+    if (hov) {                                                // influence window + dotted line at the holiday
+      const x0 = Math.max(a.left, xs.getPixelForValue(hov.t - hov.d[0] * 86400000));
+      const x1 = Math.min(a.right, xs.getPixelForValue(hov.t + (hov.d[1] + 1) * 86400000));
+      if (x1 > x0) { ctx.fillStyle = `rgba(${HOL_MARK_COLORS[hov.level]}, 0.08)`; ctx.fillRect(x0, a.top, x1 - x0, a.bottom - a.top); }
+      const x = Math.round(xs.getPixelForValue(hov.t)) + 0.5;
+      ctx.strokeStyle = `rgba(${HOL_MARK_COLORS[hov.level]}, 0.7)`;
+      ctx.lineWidth = 1; ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, a.bottom); ctx.stroke(); ctx.setLineDash([]);
+    }
+    // low first, so relevant markers are drawn on top
+    const order = { unknown: 0, low: 1, medium: 2, high: 3 };
+    [...items].sort((p, q) => order[p.level] - order[q.level]).forEach(it => {
+      if (it.t < xs.min || it.t > xs.max) return;
+      const x = xs.getPixelForValue(it.t), col = HOL_MARK_COLORS[it.level];
+      const r = it.level === 'high' ? 6 : it.level === 'medium' ? 5 : 4;
+      ctx.beginPath(); ctx.moveTo(x - r, y0); ctx.lineTo(x + r, y0); ctx.lineTo(x, y0 + r * 1.4); ctx.closePath();
+      if (it.future) { ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = `rgb(${col})`; ctx.lineWidth = 1.5; ctx.stroke(); }
+      else { ctx.fillStyle = `rgba(${col}, ${it === hov ? 1 : 0.9})`; ctx.fill(); }
+      if (it.moving) {                                        // moving holiday (Easter, nth weekday, lunar): circle around it
+        ctx.beginPath(); ctx.arc(x, y0 + r * 0.55, r + 3.5, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgb(${col})`; ctx.lineWidth = 1.2; ctx.stroke();
+      }
+    });
+    ctx.restore();
+  },
+  afterDraw(chart) {                                          // popup on top of everything
+    const it = chart.$holHover, a = chart.chartArea, xs = chart.scales?.x;
+    if (!it || !a || !xs) return;
+    const ctx = chart.ctx, pad = 6, lh = 14, font = LABEL_FONT();
+    ctx.save();
+    ctx.font = `bold ${font}`;
+    let w = ctx.measureText(it.lines[0]).width;
+    ctx.font = font;
+    it.lines.slice(1).forEach(l => { w = Math.max(w, ctx.measureText(l).width); });
+    const bw = w + pad * 2, bh = it.lines.length * lh + pad * 2 - 2;
+    const mx = xs.getPixelForValue(it.t);
+    const bx = Math.min(Math.max(mx - bw / 2, 2), chart.width - bw - 2);
+    const by = holidayMarksPlugin.markY(chart) + 14;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 4); else ctx.rect(bx, by, bw, bh);
+    ctx.fill();
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    it.lines.forEach((l, i) => {
+      ctx.font = i === 0 ? `bold ${font}` : font;
+      ctx.fillStyle = i === 0 ? `rgb(${it.level === 'low' || it.level === 'unknown' ? '226, 232, 240' : HOL_MARK_COLORS[it.level]})` : '#e2e8f0';
+      if (i === 0 && (it.level === 'high' || it.level === 'medium')) ctx.fillStyle = it.level === 'high' ? '#fca5a5' : '#fdba74';
+      ctx.fillText(l, bx + pad, by + pad + i * lh);
+    });
+    ctx.restore();
+  }
+};
+
 // Hover: mark the hovered day and its homologous days (nearest same weekday, every year in the data)
 const homologHoverPlugin = {
   id: 'homologHover',
@@ -933,7 +1295,7 @@ const homologHoverPlugin = {
     if (!cfg || !cfg.allDates?.length) return;
     const e = args.event, a = chart.chartArea;
     let marks = null;
-    if (e.type !== 'mouseout' && a && e.x >= a.left && e.x <= a.right && e.y >= a.top && e.y <= a.bottom) {
+    if (!chart.$holHover && e.type !== 'mouseout' && a && e.x >= a.left && e.x <= a.right && e.y >= a.top && e.y <= a.bottom) {
       const t = chart.scales.x.getValueForPixel(e.x);
       if (Number.isFinite(t)) {
         let best = cfg.allDates[0];
@@ -1068,6 +1430,8 @@ function monthStartWeeks(isoYear) {
   // MODAL RENDERER
   // ═══════════════════════════════════════════════════════════════════════
 
+  // Cleanup of the modal on screen (charts, observers, listeners, pop-out window); null when none
+  let disposeActiveModal = null;
   window.showStlModal = function(analysisJson, opts) {
     opts = opts || {};
 
@@ -1279,6 +1643,55 @@ function monthStartWeeks(isoYear) {
         /* booking curve */
         .curve-controls { display: flex; gap: 16px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px; }
         .curve-controls select { min-width: 260px; }
+        .curve-dep-slot:empty { display: none; }
+        .curve-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin: 4px 0 2px; font-size: 12px; color: #475569; }
+        .curve-legend:empty { display: none; }
+        .curve-legend__item { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 4px; cursor: pointer; user-select: none; }
+        .curve-legend__item:hover { background: #f1f5f9; }
+        .curve-legend__item--off { color: #94a3b8; text-decoration: line-through; }
+        .curve-legend__item--off .curve-legend__sw { opacity: 0.35; }
+        .curve-legend__sw { flex: none; width: 22px; height: 10px; display: inline-flex; align-items: center; justify-content: center; }
+        .curve-part + .curve-part { margin-top: 10px; }
+        /* LAMBDA / ALPHA label and the series-quality strip on one line */
+        .curve-part__head { display: flex; align-items: stretch; gap: 8px; margin: 6px 0 6px; }
+        .curve-part__title {
+          display: inline-flex; align-items: center; flex: none; padding: 4px 10px; border-radius: 4px;
+          background: #e5e7eb; font-size: 12px; font-weight: 700; color: #334155; text-transform: uppercase; letter-spacing: 0.4px;
+        }
+        .curve-part__head .curve-part__status { flex: 1; min-width: 0; }
+        .curve-part__head .curve-part__status:empty { display: none; }
+        .curve-part__head .stl-status { margin-bottom: 0; height: 100%; box-sizing: border-box; }
+        .curve-part__title--table { margin: 12px 0 4px; }
+        /* date-range calendar (DCP Demand Profile) */
+        .stl-range { position: relative; display: flex; align-items: stretch; gap: 4px; }
+        .stl-control .stl-range button { min-width: 0; cursor: pointer; }
+        .stl-control .stl-range .stl-range__field { min-width: 300px; text-align: left; display: flex; align-items: center; gap: 8px; }
+        .stl-range__field::after { content: '▾'; margin-left: auto; color: #94a3b8; }
+        .stl-control .stl-range .stl-range__step { padding: 6px 8px; color: #475569; }
+        .stl-range__field:hover, .stl-range__step:hover, .stl-range--open .stl-range__field { border-color: #1a73e8 !important; }
+        .stl-cal {
+          display: none; position: absolute; left: 0; top: calc(100% + 4px); z-index: 60; padding: 10px;
+          background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; box-shadow: 0 6px 18px rgba(15, 23, 42, .15);
+          font-size: 12px; color: #334155; user-select: none;
+        }
+        .stl-range--open .stl-cal { display: block; }
+        .stl-cal__head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-weight: 600; }
+        .stl-control .stl-cal__head button { padding: 2px 8px; font-size: 12px; }
+        .stl-cal__grid { display: grid; grid-template-columns: 40px repeat(7, 30px); gap: 2px; }
+        .stl-cal__dow { text-align: center; font-size: 10px; font-weight: 600; color: #94a3b8; padding: 2px 0; }
+        .stl-cal__wk, .stl-cal__day { height: 26px; display: flex; align-items: center; justify-content: center; border-radius: 4px; cursor: pointer; }
+        .stl-cal__wk { font-size: 10px; font-weight: 600; color: #1a73e8; background: #f1f5f9; }
+        .stl-cal__wk:hover { background: #dbeafe; }
+        .stl-cal__wk--star { color: #7c3aed; }
+        .stl-cal__day:hover { background: #e2e8f0; }
+        .stl-cal__day--out { color: #cbd5e1; }
+        .stl-cal__day--fc { font-weight: 700; }
+        .stl-cal__day--today { box-shadow: inset 0 0 0 1px #94a3b8; }
+        .stl-cal__day--in { background: #dbeafe; border-radius: 0; }
+        .stl-cal__day--edge { background: #1a73e8 !important; color: #fff; border-radius: 4px; }
+        .stl-cal__day--off, .stl-cal__wk--off { color: #e2e8f0; cursor: default; background: transparent; pointer-events: none; }
+        .stl-cal__hint { margin-top: 8px; font-size: 11px; color: #64748b; max-width: 270px; line-height: 1.4; }
+        .stl-cal__hint b { font-weight: 700; color: #334155; }
         .curve-log { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #475569; }
         .curve-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 12px; }
         .curve-table th, .curve-table td { padding: 5px 8px; border-bottom: 1px solid #f1f5f9; text-align: right; white-space: nowrap; }
@@ -1299,6 +1712,18 @@ function monthStartWeeks(isoYear) {
           text-transform: uppercase; font-size: 10px; letter-spacing: 0.4px;
         }
         .stl-chip--warn { color: #92400e; }
+        /* header bar: STL settings + Recalculate */
+        .stl-recalc { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .stl-recalc select, .stl-recalc button {
+          font: inherit; font-size: 11px; padding: 1px 6px; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; color: #334155;
+        }
+        .stl-recalc label { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: #334155; cursor: pointer; }
+        .stl-recalc button { cursor: pointer; }
+        .stl-recalc button:not(:disabled):hover { border-color: #1a73e8; color: #1a73e8; }
+        .stl-recalc button.stl-recalc--go { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+        .stl-recalc button:disabled { opacity: .55; cursor: default; }
+        .stl-recalc__status { font-size: 11px; color: #64748b; }
+        .stl-recalc__status--bad { color: #b3261e; }
         .stl-banner { width: 100%; padding: 6px 10px; border-radius: 6px; font-size: 12px; }
         .stl-status {
           display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
@@ -1443,6 +1868,158 @@ function monthStartWeeks(isoYear) {
           background: none; border: none; padding: 0; margin-left: auto; font: inherit; font-size: 10px;
           color: #1a73e8; text-decoration: underline; cursor: pointer; min-width: 0;
         }
+        /* Local AI assistant (test) on Influence Triage */
+        .stl-ai-wrap { margin: 0 0 10px; }
+        .stl-ai-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #e0e7ff;
+          background: #f5f7ff; border-radius: 6px; font-size: 12px; color: #334155; }
+        .stl-ai-bar__title { font-weight: 700; color: #4338ca; margin-right: 4px; }
+        .stl-ai-bar select { font: inherit; padding: 3px 6px; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; }
+        .stl-ai-bar__btn { font: inherit; padding: 3px 10px; border: 1px solid #4f46e5; border-radius: 4px; background: #4f46e5; color: #fff; cursor: pointer; }
+        .stl-ai-bar__btn:disabled { opacity: .6; cursor: default; }
+        .stl-ai-bar__btn--ghost { background: #fff; color: #4f46e5; }
+        .stl-ai-bar__prog { width: 120px; height: 6px; background: #e0e7ff; border-radius: 3px; overflow: hidden; }
+        .stl-ai-bar__fill { height: 100%; width: 0; background: #4f46e5; transition: width .2s; }
+        .stl-ai-bar__status { flex: 1; min-width: 160px; color: #475569; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .stl-ai-bar__status--err { color: #b91c1c; white-space: normal; }
+        .stl-ai-bar__link { font: inherit; font-size: 11px; border: 0; background: none; color: #1a73e8; cursor: pointer; padding: 0 2px; text-decoration: underline; }
+        .stl-ai-bar__steps { margin: 6px 0 0; padding: 8px 10px; max-height: 160px; overflow: auto; background: #0f172a; color: #e2e8f0;
+          font-size: 11px; border-radius: 6px; white-space: pre-wrap; }
+        .stl-ai-td { white-space: nowrap; }
+        .stl-ai-btn { font: inherit; font-size: 11px; padding: 2px 8px; border: 1px solid #c7d2fe; border-radius: 12px; background: #eef2ff;
+          color: #4338ca; cursor: pointer; }
+        .stl-ai-btn:hover, .stl-ai-btn--open { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+        .stl-ai-row > td { background: #fafbff; padding: 0 !important; }
+        .stl-ai-card { padding: 10px 14px 12px; font-size: 12px; color: #334155; line-height: 1.5; cursor: default; }
+        .stl-ai-card__head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+        .stl-ai-pill { font-weight: 700; font-size: 11px; padding: 2px 10px; border-radius: 10px; letter-spacing: .5px; }
+        .stl-ai-pill--keep { background: #dcfce7; color: #166534; }
+        .stl-ai-pill--review { background: #fef3c7; color: #92400e; }
+        .stl-ai-pill--reduce { background: #fee2e2; color: #991b1b; }
+        .stl-ai-card__conf { color: #64748b; }
+        .stl-ai-card__meta { margin-left: auto; color: #94a3b8; font-size: 11px; }
+        .stl-ai-card__sum { font-weight: 600; margin: 2px 0 4px; }
+        .stl-ai-card__cap { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; color: #64748b; margin-top: 4px; }
+        .stl-ai-card__list { margin: 2px 0 2px 18px; padding: 0; }
+        .stl-ai-card__warn { margin-top: 6px; padding: 4px 8px; background: #fff7ed; border: 1px solid #fed7aa; border-radius: 4px; color: #9a3412; }
+        .stl-ai-card__err { color: #b91c1c; }
+        .stl-ai-card__wait { color: #4338ca; }
+        .stl-ai-card__raw { margin: 6px 0 0; padding: 6px 8px; background: #f1f5f9; border-radius: 4px; font-size: 11px; white-space: pre-wrap; max-height: 160px; overflow: auto; }
+        .stl-ai-card__foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+        .stl-ai-rate { font-size: 13px; border: 1px solid #e2e8f0; background: #fff; border-radius: 4px; padding: 0 6px; cursor: pointer; filter: grayscale(1); opacity: .7; }
+        .stl-ai-rate--on, .stl-ai-rate:hover { filter: none; opacity: 1; border-color: #4f46e5; }
+        .stl-ai-card__facts { margin-top: 6px; }
+        .stl-ai-card__facts summary { cursor: pointer; color: #64748b; font-size: 11px; }
+        .stl-ai-card__facts pre { margin: 4px 0 0; padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;
+          font-size: 11px; max-height: 220px; overflow: auto; }
+        /* ✨ Ask AI tab */
+        .stl-tab--ask { color: #4f46e5; font-weight: 600; }
+        .stl-tab-panel[data-panel="ask"].active { flex: 1; min-height: 0; }
+        .stl-ask-box { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        #ask-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        .stl-ask { flex: 1; min-height: 360px; display: flex; flex-direction: column; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; background: #fbfcff; }
+        .stl-ask__log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+        .stl-ask__form { display: flex; gap: 8px; align-items: flex-end; padding: 10px 12px; border-top: 1px solid #e2e8f0; background: #fff; }
+        .stl-ask__input { flex: 1; resize: vertical; min-height: 38px; max-height: 160px; font: inherit; font-size: 13px; padding: 8px 10px;
+          border: 1px solid #cbd5e1; border-radius: 8px; outline: none; }
+        .stl-ask__input:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, .15); }
+        .stl-ask__formbtns { display: flex; gap: 6px; align-items: center; }
+        .stl-ask__send, .stl-ask__brief { font: inherit; font-size: 12px; min-width: 0; padding: 8px 14px; border-radius: 8px; cursor: pointer; border: 1px solid #4f46e5; }
+        .stl-ask__send { background: #4f46e5; color: #fff; }
+        .stl-ask__send--stop { background: #fff; color: #b91c1c; border-color: #fca5a5; }
+        .stl-ask__brief { background: #eef2ff; color: #4338ca; border-color: #c7d2fe; }
+        .stl-ask__brief:disabled { opacity: .5; cursor: default; }
+        .stl-ask-hero { margin: auto; max-width: 720px; text-align: center; color: #334155; padding: 20px 0; }
+        .stl-ask-hero__icon { font-size: 34px; }
+        .stl-ask-hero__title { font-size: 18px; font-weight: 700; color: #1e1b4b; margin: 6px 0; }
+        .stl-ask-hero__sub { font-size: 12.5px; color: #64748b; line-height: 1.55; margin-bottom: 14px; }
+        .stl-ask-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+        .stl-ask-chips--follow { justify-content: flex-start; margin-top: 10px; }
+        .stl-ask-chip { font: inherit; font-size: 12px; min-width: 0; padding: 6px 12px; border-radius: 16px; border: 1px solid #c7d2fe; background: #fff;
+          color: #3730a3; cursor: pointer; transition: background .15s, transform .15s; }
+        .stl-ask-chip:hover { background: #eef2ff; transform: translateY(-1px); }
+        .stl-ask-chip--main { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border-color: transparent; font-weight: 600; }
+        .stl-ask-chip--main:hover { background: linear-gradient(135deg, #4338ca, #6d28d9); }
+        .stl-ask-msg { display: flex; gap: 8px; align-items: flex-start; }
+        .stl-ask-msg--user { justify-content: flex-end; }
+        .stl-ask-msg--user .stl-ask-bubble { background: #4f46e5; color: #fff; border-radius: 14px 14px 4px 14px; max-width: 70%; white-space: pre-wrap; }
+        .stl-ask-msg--ai .stl-ask-bubble { background: #fff; border: 1px solid #e2e8f0; border-radius: 4px 14px 14px 14px; max-width: 86%; flex: 1;
+          box-shadow: 0 1px 2px rgba(15, 23, 42, .04); }
+        .stl-ask-bubble { padding: 10px 14px; font-size: 13px; line-height: 1.55; color: #1e293b; }
+        .stl-ask-avatar { width: 28px; height: 28px; flex: none; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+          background: linear-gradient(135deg, #6366f1, #a855f7); color: #fff; font-size: 14px; }
+        .stl-ask-steps { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px dashed #e2e8f0; }
+        .stl-ask-step summary { cursor: pointer; font-size: 11.5px; color: #6366f1; list-style: none; }
+        .stl-ask-step summary::-webkit-details-marker { display: none; }
+        .stl-ask-step pre { margin: 4px 0 6px; padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; font-size: 11px;
+          max-height: 220px; overflow: auto; white-space: pre-wrap; }
+        .stl-ask-step__note { font-size: 11px; color: #94a3b8; }
+        .stl-ask-wait { display: flex; align-items: center; gap: 8px; color: #4338ca; font-size: 12px; }
+        .stl-ask-dots { width: 22px; height: 6px; background: radial-gradient(circle, #6366f1 2.5px, transparent 3px) 0 0 / 8px 6px repeat-x;
+          animation: stl-ask-pulse 1s infinite ease-in-out; }
+        @keyframes stl-ask-pulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
+        .stl-ask-caret { display: inline-block; width: 7px; height: 14px; margin-left: 2px; background: #6366f1; vertical-align: text-bottom;
+          animation: stl-ask-pulse .8s infinite; }
+        .stl-ask-md p { margin: 0 0 6px; }
+        .stl-ask-md ol, .stl-ask-md ul { margin: 2px 0 8px 20px; padding: 0; }
+        .stl-ask-md li { margin: 3px 0; }
+        .stl-ask-md code { background: #f1f5f9; padding: 0 4px; border-radius: 3px; font-size: 12px; }
+        .stl-ask-ref { color: #4338ca; background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 10px; padding: 0 7px; font-weight: 600;
+          font-size: 12px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+        .stl-ask-ref:hover { background: #4f46e5; color: #fff; }
+        .stl-ask-wk { color: #0f766e; border-bottom: 1px dotted #0f766e; cursor: pointer; text-decoration: none; font-weight: 600; }
+        .stl-ask-wk:hover { color: #115e59; background: #ccfbf1; }
+        .stl-ask-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-top: 6px; border-top: 1px solid #f1f5f9; }
+        .stl-ask-foot .stl-ai-card__meta { margin-left: 0; margin-right: auto; }
+        /* Time Series ⚙ options popup */
+        .stl-cfg { position: relative; display: inline-flex; align-items: center; }
+        .stl-cfg__btn {
+          display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0;
+          border: 0; border-radius: 50%; background: transparent; color: #64748b; cursor: pointer; min-width: 0;
+          transition: background .15s, color .15s;
+        }
+        .stl-cfg__btn svg { display: block; transition: transform .3s ease; }
+        .stl-cfg__btn:hover { background: #eef2f7; color: #1a73e8; }
+        .stl-cfg__btn:hover svg { transform: rotate(45deg); }
+        .stl-cfg--open .stl-cfg__btn { background: #e8f0fe; color: #1a73e8; }
+        .stl-cfg__btn:focus-visible { outline: 2px solid #1a73e8; outline-offset: 1px; }
+        /* fixed + placed by script (opens to the left of the cog, kept inside the window) so the modal never clips it */
+        .stl-cfg__pop {
+          display: none; position: fixed; left: 0; top: 0; z-index: 1000; width: max-content; min-width: 220px;
+          background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; box-shadow: 0 6px 18px rgba(15, 23, 42, .15);
+          padding: 6px 0; color: #334155; font-size: 12px; font-weight: 400; text-align: left; text-transform: none; letter-spacing: 0;
+        }
+        .stl-cfg--open .stl-cfg__pop { display: block; }
+        .stl-cfg__head { padding: 2px 12px 6px; font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: 0.4px; border-bottom: 1px solid #f1f5f9; margin-bottom: 4px; }
+        .stl-cfg__row { display: flex; align-items: center; padding: 4px 12px; }
+        .stl-cfg__row:hover { background: #f8fafc; }
+        .stl-cfg__row--sub { padding-left: 30px; }
+        .stl-cfg__row .stl-ts-out { margin: 0; }
+        .stl-cfg__row .stl-info { margin-left: auto; padding-left: 10px; }
+        .stl-cfg__row .stl-info__pop { right: 0; left: auto; max-height: 60vh; overflow-y: auto; }
+        .stl-cfg__foot { padding: 6px 12px 2px; margin-top: 4px; border-top: 1px solid #f1f5f9; font-size: 10px; color: #94a3b8; }
+        /* Time Series 'Variables' button + show/hide list (replaces the chart legend) */
+        .stl-vars { position: relative; margin-left: auto; }
+        .stl-vars + .stl-link { margin-left: 0; }
+        .stl-vars__btn {
+          font: inherit; font-size: 10px; padding: 1px 8px; border: 1px solid #cbd5e1; border-radius: 4px;
+          background: #fff; color: #334155; cursor: pointer; min-width: 0;
+        }
+        .stl-vars__btn:hover, .stl-vars--open .stl-vars__btn { border-color: #1a73e8; color: #1a73e8; }
+        .stl-vars__pop {
+          display: none; position: absolute; right: 0; top: calc(100% + 4px); z-index: 60;
+          width: max-content; min-width: 240px; max-width: 460px; max-height: 50vh; overflow-y: auto;
+          background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; box-shadow: 0 6px 18px rgba(15, 23, 42, .15);
+          padding: 6px 0; color: #334155; font-size: 12px; text-align: left;
+        }
+        .stl-vars--open .stl-vars__pop { display: block; }
+        .stl-vars__actions { display: flex; gap: 12px; padding: 2px 12px 6px; border-bottom: 1px solid #f1f5f9; margin-bottom: 4px; }
+        .stl-vars__actions .stl-link { margin-left: 0; font-size: 11px; }
+        .stl-vars__item { display: flex; align-items: center; gap: 8px; padding: 3px 12px; cursor: pointer; user-select: none; }
+        .stl-vars__item:hover { background: #f8fafc; }
+        .stl-vars__item input { margin: 0; cursor: pointer; }
+        .stl-vars__item--off .stl-vars__text { color: #94a3b8; text-decoration: line-through; }
+        .stl-vars__sw { flex: none; width: 22px; height: 10px; display: inline-flex; align-items: center; justify-content: center; }
+        .stl-vars__sw i { display: block; }
         .stl-badge--info { background: #f1f5f9; color: #64748b; }
 
         /* reliability guide */
@@ -1550,6 +2127,7 @@ function monthStartWeeks(isoYear) {
     }
 
     // ─── Build DOM ───────────────────────────────────────────────────────────
+    disposeActiveModal?.();
     document.querySelectorAll('.stl-modal-overlay').forEach(el => el.remove());
 
     const overlay = document.createElement('div');
@@ -1568,6 +2146,7 @@ function monthStartWeeks(isoYear) {
           <button class="stl-tab active" data-tab="time-series">Time Series &amp; Seasonality</button>
           <button class="stl-tab" data-tab="booking-curve">DCP Demand Profile</button>
           <button class="stl-tab" data-tab="triage">Influence Triage</button>
+          <button class="stl-tab stl-tab--ask" data-tab="ask">✨ Ask AI</button>
           <button class="stl-tab" data-tab="correlation">Correlation</button>
           <button class="stl-tab" data-tab="week-clusters">Week Clusters</button>
           <button class="stl-tab" data-tab="quality">Data Quality</button>
@@ -1632,9 +2211,10 @@ function monthStartWeeks(isoYear) {
               <div id="curve-status"></div>
               <div class="curve-controls">
                 <div class="stl-control">
-                  <label>Departure Week (★ = influenced)</label>
-                  <select id="stl-curve-week"></select>
+                  <label>Departure dates (★ = influenced week)</label>
+                  <div id="stl-curve-range"></div>
                 </div>
+                <div id="stl-curve-dep-slot" class="curve-dep-slot"></div>
                 <div class="stl-control">
                   <label>Scale</label>
                   <div class="stl-toggle-group" id="stl-curve-scale">
@@ -1644,15 +2224,26 @@ function monthStartWeeks(isoYear) {
                 </div>
                 <label class="curve-log"><input type="checkbox" id="stl-curve-log"> Log axis</label>
               </div>
-              <div class="stl-chart-wrap" style="height: 380px;"><canvas id="stl-chart-curve"></canvas></div>
+              <div class="curve-legend" id="stl-curve-legend"></div>
+              ${(hasBothTypes ? [['lambda', 'Lambda'], ['alpha', 'Alpha']] : [['single', '']]).map(([t, name]) => `
+              <div class="curve-part" data-curve-type="${t}">
+                <div class="curve-part__head">
+                  ${name ? `<div class="curve-part__title">${name}</div>` : ''}
+                  <div class="curve-part__status"></div>
+                </div>
+                <div class="stl-chart-wrap" style="height: 247px;"><canvas class="curve-part__canvas"></canvas></div>
+              </div>`).join('')}
               <div class="curve-note">
-                History = weekly mean of past actuals for the same ISO week and DCP. Range shown with ≥ 2 previous years.
+                Values = mean over the selected departure dates. History: for one whole ISO week, the same ISO week in previous years;
+                for any other dates, the same weekdays one, two, … years back. Range shown with ≥ 2 previous years.
                 Levels are not trend-adjusted: if the system forecast is also outside the range, it is market level, not the influence.
                 Zero/invalid observations are excluded from history, so weeks that contained them can look higher than they were.
-                Moving holidays (Easter, Carnival) are not aligned by ISO week.
+                Moving holidays (Easter, Carnival) are not aligned by week or weekday.
                 Assessments are marked "Indicative" for Caution series and not shown for Unreliable series.
               </div>
-              <div style="overflow-x:auto;"><table class="curve-table" id="stl-curve-table"></table></div>
+              ${(hasBothTypes ? [['lambda', 'Lambda'], ['alpha', 'Alpha']] : [['single', '']]).map(([t, name]) => `
+              ${name ? `<div class="curve-part__title curve-part__title--table">${name}</div>` : ''}
+              <div style="overflow-x:auto;"><table class="curve-table" data-curve-table="${t}"></table></div>`).join('')}
             </div>
           </div>
           <!-- TAB: Influence Triage -->
@@ -1660,6 +2251,13 @@ function monthStartWeeks(isoYear) {
             <div class="stl-chart-box">
               <div class="stl-chart-box__title">Influence Triage <span>— every influenced series, most urgent first</span></div>
               <div id="triage-wrap"></div>
+            </div>
+          </div>
+          <!-- TAB: ✨ Ask AI (conversation about the data) -->
+          <div class="stl-tab-panel" data-panel="ask">
+            <div class="stl-chart-box stl-ask-box">
+              <div class="stl-chart-box__title">✨ Ask AI <span>— a conversation about this market's data (local model, test)</span></div>
+              <div id="ask-wrap"></div>
             </div>
           </div>
           <!-- TAB: Clusters of DCP × departure time × week -->
@@ -1752,6 +2350,43 @@ function monthStartWeeks(isoYear) {
     let chartResid = null;
     let scaleMode = 'absolute';
     let highlightDow = '';   // '' = none, '0'..'6' = Mon..Sun
+    // Highlight weekday → the engine runs again on that weekday's rows only (all DCPs / departure times),
+    // once per (type, weekday) while the modal is open. Its trend / trend forecast are that weekday's own.
+    const engineInput = analysisJson?.engineInput || null;
+    const weekdayRuns = new Map();   // 'alpha|2' → { status: 'running' | 'done' | 'error', result, error }
+    function weekdayRun(type, hd) {
+      const k = `${type}|${hd}`;
+      if (weekdayRuns.has(k)) return weekdayRuns.get(k);
+      const run = { status: 'running', result: null, error: null };
+      weekdayRuns.set(k, run);
+      if (!engineInput?.rows?.length) {
+        run.status = 'error';
+        run.error = 'this result has no raw data (older format). Run the analysis again.';
+        return run;
+      }
+      const dateCol = engineInput.payload.date_col;
+      const rows = engineInput.rows.filter(r => {
+        const t = dayMs(r[dateCol]);
+        return Number.isFinite(t) && (new Date(t).getUTCDay() + 6) % 7 === hd;
+      });
+      if (!rows.length) {
+        run.status = 'error';
+        run.error = `no ${WEEKDAYS[hd]} departures in the data.`;
+        return run;
+      }
+      // copies: the engine must never change the rows kept for later runs
+      runLocalJob({ ...engineInput.payload, ...ENGINE_VALUE_COLS[type], rows: rows.map(r => ({ ...r })) }, {})
+        .then(res => {
+          if (!res || !res.by_dcp) throw new Error(res?.error || 'Empty result');
+          run.status = 'done'; run.result = res;
+        })
+        .catch(e => { run.status = 'error'; run.error = describeJobError(e); })
+        .finally(() => {
+          // redraw only if the user still looks at this type / weekday
+          if (modalEl.isConnected && analysisType === type && highlightDow === String(hd)) renderTs();
+        });
+      return run;
+    }
     let hideOutliers = true;
     let tsBounds = null;   // { lo, hi, hidden } for the current Time Series chart
     let compareWith = null;   // { dcp, dep } overlaid on the Time Series chart (observed values)
@@ -1761,19 +2396,39 @@ function monthStartWeeks(isoYear) {
     const corrCache = new Map();
     let expandMode = '';   // '' = single series, 'deps' = all departure times, 'dcps' = all DCPs
     let tsMulti = [];      // expand mode: [{ chart, bounds }] for each Time Series chart
+    const tsHidden = new Set();   // Time Series series hidden with the 'Variables' list (by tsKey), kept across redraws
+    let tsVarsOpen = null;        // the open 'Variables' list: { close }
     let seasMulti = [];    // expand mode: Weekly Seasonality charts
     const allTsCharts   = () => [chartTs, ...tsMulti.map(m => m.chart)].filter(Boolean);
     const allSeasCharts = () => [chartSeas, ...seasMulti].filter(Boolean);
     let tsTips = false;     // Time Series tooltips
-    let weightedAlpha = true; // Alpha only: lambda-weighted rolling average
-    let showYoy = true;       // Time Series: trend forecast × pattern of the last 2 years
+    // Time Series options behind the ⚙ button; saved in Tampermonkey storage (kept across reloads).
+    // Key does not start with 'stl_', so the old-cache cleanup never removes it.
+    const TS_OPTS_KEY = 'hf_ts_options';
+    const tsOpts = (() => {
+      const def = { weightedAlpha: true, showYoy: true, showHolidays: true };
+      try {
+        const v = typeof GM_getValue === 'function' ? GM_getValue(TS_OPTS_KEY, null) : null;
+        const o = typeof v === 'string' ? JSON.parse(v) : v;
+        if (o && typeof o === 'object') Object.keys(def).forEach(k => { if (typeof o[k] === 'boolean') def[k] = o[k]; });
+      } catch (e) { /* defaults */ }
+      return def;
+    })();
+    const saveTsOpts = () => {
+      const o = { weightedAlpha, showYoy, showHolidays };
+      try { if (typeof GM_setValue === 'function') GM_setValue(TS_OPTS_KEY, JSON.stringify(o)); }
+      catch (e) { console.warn('[RM AI] could not save Time Series options', e); }
+    };
+    let weightedAlpha = tsOpts.weightedAlpha; // Alpha only: lambda-weighted rolling average
+    let showHolidays = tsOpts.showHolidays;    // Time Series: holiday markers along the top (POS calendar)
+    let showYoy = tsOpts.showYoy;       // Time Series: trend forecast + Weekly Seasonality Historical Mean
     let seasTips = true;   // Weekly Seasonality tooltips
     let analysisType = 'lambda';
     if (hasBothTypes && !Object.keys(byDcpLambda).length && Object.keys(byDcpAlpha).length) {
       analysisType = 'alpha';
     }
 
-    let chartCurve = null;
+    const curveCharts = {};   // 'lambda' | 'alpha' | 'single' → Chart
     let chartDemand = null;
     let demandCtx = null;        // { date, dcp, dep } of the open demand popup
     let demandIdx = null;        // built on first use
@@ -1781,6 +2436,7 @@ function monthStartWeeks(isoYear) {
     const demandData = analysisJson?.demand || null;
     let curveScale = 'raw';
     let curveLog = false;
+    const curveHidden = new Set();   // dataset _key hidden in both Demand Profile charts (shared legend)
     const curveCache = new Map();   // `${type}|${dep}` → index (results don't change while modal is open)
     const assessMemo = new Map();   // `${type}|dcpN_dep` → assessment
 
@@ -1793,12 +2449,23 @@ function monthStartWeeks(isoYear) {
     // Canvases are looked up once and never removed. They move with modalEl into the pop-out.
     const tsCanvas     = modalEl.querySelector('#stl-chart-ts');
     const seasCanvas   = modalEl.querySelector('#stl-chart-seas');
-    const curveCanvas  = modalEl.querySelector('#stl-chart-curve');
     const residCanvas  = modalEl.querySelector('#stl-chart-resid');
-    const elCurveWeek  = modalEl.querySelector('#stl-curve-week');
+    const elCurveRange = modalEl.querySelector('#stl-curve-range');
+    let curveSel = null;                 // DCP Demand Profile: selected departure dates { from, to } ('YYYY-MM-DD')
     const elCurveScale = modalEl.querySelector('#stl-curve-scale');
     const elCurveLog   = modalEl.querySelector('#stl-curve-log');
-    const elCurveTable = modalEl.querySelector('#stl-curve-table');
+    // One chart part per analysis type (Lambda + Alpha shown together), or one 'single' part
+    const curveTypes = hasBothTypes ? ['lambda', 'alpha'] : [null];
+    const curveKey = t => t || 'single';
+    const curveParts = Object.fromEntries(curveTypes.map(t => {
+      const box = modalEl.querySelector(`[data-curve-type="${curveKey(t)}"]`);
+      return [curveKey(t), { type: t, canvas: box.querySelector('canvas'), status: box.querySelector('.curve-part__status'),
+        table: modalEl.querySelector(`[data-curve-table="${curveKey(t)}"]`) }];
+    }));
+    // Departure Time selector: moved into the DCP Demand Profile controls while that tab is open
+    const elDepCtl = modalEl.querySelector('#stl-ctl-dep');
+    const depCtlHome = { parent: elDepCtl.parentElement, next: elDepCtl.nextSibling };
+    const elCurveDepSlot = modalEl.querySelector('#stl-curve-dep-slot');
 
 
     // Weekday highlight: lives inside the Time Series box (specific to that chart)
@@ -1815,11 +2482,14 @@ function monthStartWeeks(isoYear) {
       elTsDow.appendChild(o);
     });
     dowBar.appendChild(elTsDow);
+    const elTsDowNote = mk('span', 'stl-ts-dow__note', '');   // per-weekday engine run status
+    elTsDowNote.style.cssText = 'font-size:11px; color:#64748b; margin-left:6px;';
+    dowBar.appendChild(elTsDowNote);
     tsTitle.appendChild(dowBar);   // same line as "Time Series — LAMBDA · DCP 6 · …"
 
     elTsDow.addEventListener('change', () => {
       highlightDow = elTsDow.value;
-      allTsCharts().forEach(c => c.update('none'));
+      renderTs();                    // rebuild: adds / removes the lines for the selected weekday
     });
 
     //outliers switch
@@ -1857,8 +2527,60 @@ function monthStartWeeks(isoYear) {
     };
 
     addTick(tsTitle, 'Tooltips', tsTips, on => { tsTips = on; allTsCharts().forEach(c => setTips(c, on)); });
-    const elWeightedAlpha = addTick(tsTitle, 'Weighted average', weightedAlpha, on => {
+
+    // ⚙ Options: Weighted average / Auto YoY pattern / Adaptive / Holidays in a small popup (saved per user)
+    const cfgWrap = mk('span', 'stl-cfg');
+    const cfgBtn = mk('button', 'stl-cfg__btn');
+    cfgBtn.type = 'button';
+    cfgBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/>' +
+      '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+    cfgBtn.title = 'Time Series options (saved in this browser)';
+    cfgBtn.setAttribute('aria-label', 'Time Series options');
+    const cfgPop = mk('div', 'stl-cfg__pop');
+    cfgPop.appendChild(mk('div', 'stl-cfg__head', 'Time Series options'));
+    cfgWrap.append(cfgBtn, cfgPop);
+    tsTitle.appendChild(cfgWrap);
+    cfgPop.appendChild(mk('div', 'stl-cfg__foot', 'Saved in this browser for your next sessions.'));
+    const cfgFoot = cfgPop.lastChild;
+    const cfgRowBeforeFoot = () => { const r = mk('div', 'stl-cfg__row'); cfgPop.insertBefore(r, cfgFoot); return r; };
+    {
+      // Below the cog, right edge on the cog (opens leftwards), clamped to the window; above it if no room below.
+      const place = () => {
+        const win = cfgBtn.ownerDocument.defaultView;
+        const r = cfgBtn.getBoundingClientRect();
+        const w = cfgPop.offsetWidth, h = cfgPop.offsetHeight, m = 8;
+        const left = Math.max(m, Math.min(r.right - w, win.innerWidth - w - m));
+        let top = r.bottom + 4;
+        if (top + h > win.innerHeight - m && r.top - 4 - h >= m) top = r.top - 4 - h;
+        cfgPop.style.left = left + 'px';
+        cfgPop.style.top = top + 'px';
+      };
+      const onMove = () => place();
+      const close = () => {
+        cfgWrap.classList.remove('stl-cfg--open');
+        try {
+          doc().removeEventListener('mousedown', onDown, true); doc().removeEventListener('keydown', onKey, true);
+          doc().removeEventListener('scroll', onMove, true); doc().defaultView?.removeEventListener('resize', onMove);
+        } catch (e) { /* window gone */ }
+      };
+      const onDown = e => { if (!cfgWrap.contains(e.target)) close(); };
+      const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+      cfgBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (cfgWrap.classList.contains('stl-cfg--open')) { close(); return; }
+        cfgWrap.classList.add('stl-cfg--open');
+        place();
+        doc().addEventListener('mousedown', onDown, true);
+        doc().addEventListener('keydown', onKey, true);
+        doc().addEventListener('scroll', onMove, true);          // follow the cog when the modal body scrolls
+        doc().defaultView?.addEventListener('resize', onMove);
+      });
+    }
+
+    const elWeightedAlpha = addTick(cfgRowBeforeFoot(), 'Weighted average', weightedAlpha, on => {
       weightedAlpha = on;
+      saveTsOpts();
       // This toggle only changes the Time Series smoothing. Rebuild that chart
       // immediately; `render` here would otherwise resolve to the unrelated
       // progress-button renderer declared later in the outer scope.
@@ -1875,23 +2597,37 @@ function monthStartWeeks(isoYear) {
         'influenced → influenced Lambda (system if 0/missing) · ALL → sum of departure-time Lambdas.<br><br>' +
         'Tip: turn it off to check whether a red/purple gap comes from Alpha itself. Dots are not affected.'));
 
-    // Tick: historical pattern, with additive/multiplicative form selected by a two-year backtest
-    const elYoy = addTick(tsTitle, 'Auto YoY pattern', showYoy, on => { showYoy = on; renderTs(); });
+    // Tick: trend forecast + Weekly Seasonality Historical Mean (same ISO week, same scale)
+    const elYoy = addTick(cfgRowBeforeFoot(), 'Auto YoY pattern', showYoy, on => { showYoy = on; saveTsOpts(); renderTs(); });
+    const holCal = [...holCountries].join(', ');
+    const elHol = addTick(cfgRowBeforeFoot(), holCal ? `Holidays (${holCal})` : 'Holidays', showHolidays && !!holCal, on => { showHolidays = on; saveTsOpts(); renderTs(); });
+    elHol.disabled = !holCal;
+    if (!holCal) elHol.parentElement.title = 'No holiday calendar for this POS (one POS the holiday library knows is needed).';
+    elHol.parentElement.after(makeInfo(
+        '<b>Holidays (POS calendar)</b><br>' +
+        'Triangles along the top of the plot mark the public / bank holidays of the POS country, past and future ' +
+        '(filled = history, outlined = future). A circle around a triangle = moving holiday (date changes every year: Easter and ' +
+        'Easter-based days, nth-weekday holidays, lunar calendars). Hover a triangle for the dates and how demand behaved around it.<br><br>' +
+        '<b>Relevance</b> is read from this series: the biggest peak or dip of actual vs trend (3-day mean, weekday-adjusted) ' +
+        `from ${HOL_MARK_NEAR} days before to ${HOL_MARK_NEAR} days after the holiday's influence window, compared with the ` +
+        `${HOL_MARK_BASE} days before and after (their median level and normal spread). ` +
+        `<b style="color:#dc2626">Red</b> = peak ≥ ${HOL_MARK_HIGH}× normal spread, <b style="color:#ea580c">orange</b> ≥ ${HOL_MARK_MID}×, ` +
+        'grey = below that, no history, or a peak in one year and a dip in another. A holiday\'s relevance is the median over the past years in the data; future ' +
+        'holidays take it from their past occurrences.'));
     elYoy.parentElement.after(makeInfo(
         '<b>Auto YoY pattern (forecast horizon)</b><br>' +
-        'Before projecting the pattern, the latest two historical years are backtested per departure time: the older year is used ' +
-        'to predict the newer year once as an <b>additive residual</b> and once as a <b>multiplicative ratio</b>.<br><br>' +
-        'Multiplicative is accepted only when there are at least <b>20 matched days</b> and its mean absolute error is at least ' +
-        '<b>5% lower</b> than additive. Otherwise the forecast falls back to the <b>average additive residual</b>.<br><br>' +
-        'For each forecast day and every past year available, the nearest same weekday is used around the equivalent date. ' +
-        'Multiplicative series average <b>(actual ÷ weekday factor) ÷ historical trend</b>; fallback series average ' +
-        '<b>actual ÷ weekday factor − historical trend</b>.<br>' +
-        'ALL: Lambda corrections are summed; Alpha corrections are weighted by each departure time\'s system Lambda.<br><br>' +
-        '<b>Amber dashed line</b> = the automatically selected historical pattern applied to the trend forecast, smoothed like the other lines ' +
+        'Uses the <b>Historical Mean</b> of the Weekly Seasonality chart (blue line) for the same series, ' +
+        'in the scale chosen there:<br>' +
+        '<b>Absolute:</b> trend forecast + Historical Mean of the ISO week<br>' +
+        '<b>Relative:</b> trend forecast × (1 + Historical Mean of the ISO week)<br>' +
+        'then × weekday factor. Historical Mean = mean over all years of (actual ÷ weekday factor − trend), ' +
+        'or that ÷ trend in Relative, per ISO week.<br><br>' +
+        'Read back like Forecast Derived (÷ weekday factor − trend forecast, mean per ISO week), the amber line gives exactly ' +
+        'the blue line. ALL uses the ALL series, like the chart. Weeks without a Historical Mean (e.g. week 53) get no point.<br><br>' +
+        '<b>Amber dashed line</b> smoothed like the other lines ' +
         `(weekday-adjusted, ${SMOOTH_WINDOW_DAYS}d mean + ${SMOOTH_PASS2_DAYS}d).<br>` +
-        '<b>Amber band</b> = lowest to highest single year. Wide band = the years disagree.<br><br>' +
-        '<b>Holidays</b> (POS country): days near a holiday are matched with the same day relative to that holiday ' +
-        'in each past year (e.g. Good Friday ↔ Good Friday), not with the nearest weekday. Not meaningful after a regime shift.'));
+        '<b>Amber band</b> = Historical Mean ± 1σ (the blue band); hidden where the chart hides it.<br><br>' +
+        'Holidays are not aligned: like the chart, a moving holiday (e.g. Easter) stays in its ISO week.'));
 
     const seasTitle = seasCanvas.closest('.stl-chart-box').querySelector('.stl-chart-box__title');
     addTick(seasTitle, 'Tooltips', seasTips, on => { seasTips = on; allSeasCharts().forEach(c => setTips(c, on)); });
@@ -1953,6 +2689,94 @@ function monthStartWeeks(isoYear) {
       return assessMemo.get(k);
     }
 
+    // ─── Header bar: STL settings of this result + ⟳ Recalculate ──────────────
+    // Runs Alpha + Lambda again on the rows kept with the result (engineInput), with the chosen
+    // seasonal_deg / stl_extend, then reopens the viewer with the new result.
+    const resultStl = normStl(analysisJson?.engineInput?.payload || STL_DEFAULT);
+    let recalcBusy = false;
+    function renderStlControl(bar) {
+      const wrap = mk('span', 'stl-chip stl-recalc');
+      wrap.appendChild(mk('b', null, 'STL'));
+      const sel = mk('select');
+      sel.innerHTML = '<option value="1">Seasonal fit: line (1)</option><option value="0">Seasonal fit: flat (0)</option>' +
+        '<option value="str">Seasonal fit: STR (AutoSTRAsync)</option>';
+      sel.value = stlSelValue(resultStl);
+      const strBlock = strBlocker();
+      if (strBlock) { const o = sel.querySelector('option[value="str"]'); o.disabled = true; o.title = strBlock; }
+      sel.title = 'How the yearly seasonal pattern may change from year to year.\n' +
+        'Line (1): it can drift year by year (as before). With 2–4 years, the latest year pulls it strongly.\n' +
+        'Flat (0): a weighted average of the years. Recent changes go to the trend instead.\n' +
+        'STR: trend and yearly pattern fitted together by regression (stR.AutoSTRAsync); how smooth each is, and how\n' +
+        'much the pattern may change between years, is chosen by cross-validation per series. Slower than STL.' +
+        (strBlock ? `\n(STR unavailable: ${strBlock})` : '');
+      const extLab = mk('label');
+      const ext = mk('input'); ext.type = 'checkbox'; ext.checked = resultStl.stl_extend;
+      extLab.append(ext, doc().createTextNode('End extension'));
+      extLab.title = 'Before the yearly STL, extend both ends of the series with a damped-trend forecast\n' +
+        '(half the trend window), then cut the extension off. Makes the end of the trend react faster to changes;\n' +
+        'with steady growth it can flatten the end slightly.';
+      const btn = mk('button', null, '⟳ Recalculate'); btn.type = 'button';
+      const status = mk('span', 'stl-recalc__status');
+      wrap.append(sel, extLab, btn, status);
+      bar.appendChild(wrap);
+
+      const chosen = () => stlFromSel(sel.value, ext.checked);
+      const blocker = !analysisJson?.engineInput?.rows?.length
+        ? 'This result has no raw data (older format). Run the analysis again first.'
+        : !engineHasStlSettings() ? 'The local engine is older than 1.2 and ignores these settings. Update rm-local-engine.js.' : '';
+      const sync = () => {
+        const changed = stlSuffix(chosen()) !== stlSuffix(resultStl);
+        btn.disabled = recalcBusy || !!blocker || !changed;
+        btn.classList.toggle('stl-recalc--go', changed && !btn.disabled);
+        sel.disabled = ext.disabled = recalcBusy || !!blocker;
+        btn.title = blocker || (changed ? `Run Alpha + Lambda again with: ${stlLabel(chosen())}` : `This result uses: ${stlLabel(resultStl)}`);
+      };
+      sel.onchange = sync; ext.onchange = sync;
+      btn.onclick = () => recalcStl(chosen(), btn, status, sync);
+      sync();
+    }
+
+    async function recalcStl(settings, btn, status, sync) {
+      const ei = analysisJson?.engineInput;
+      if (recalcBusy || !ei?.rows?.length) return;
+      recalcBusy = true; sync();
+      status.className = 'stl-recalc__status';
+      const payload = { ...ei.payload, ...settings };
+      const types = hasBothTypes ? ['alpha', 'lambda'] : ['lambda'];
+      const prog = {};
+      const show = () => { status.textContent = 'Recalculating… ' + types.map(t => `${t === 'alpha' ? 'Alpha' : 'Lambda'} ${prog[t] || 'starting'}`).join(' · '); };
+      show();
+      try {
+        const settled = await Promise.allSettled(types.map(t =>
+          runLocalJob({ ...payload, ...ENGINE_VALUE_COLS[t], rows: ei.rows.map(r => ({ ...r })) },   // copies: kept rows never change
+            { onProgress: p => { prog[t] = `${p.done}/${p.total}`; show(); } })));
+        const next = { ...analysisJson, errors: {}, engineInput: { rows: ei.rows, payload } };
+        settled.forEach((r, i) => {
+          const t = types[i];
+          if (r.status === 'fulfilled' && r.value && r.value.by_dcp) { next[t] = r.value; return; }
+          next[t] = null;
+          next.errors[t] = describeJobError(r.status === 'rejected' ? r.reason : (r.value && r.value.error) || 'Empty result');
+        });
+        if (types.every(t => !next[t])) throw new Error(types.map(t => `${t}: ${next.errors[t]}`).join(' · '));
+        next.meta = { ...(analysisJson.meta || {}), generatedAt: new Date().toISOString() };
+        saveStlSettings(settings);   // next runs (button click) use the same settings
+        if (analysisJson.cacheBase && !Object.keys(next.errors).length) {
+          await setCached(analysisJson.cacheBase + stlSuffix(settings), next);
+        }
+        try { unsafeWindow.proshack.lastStlYoy = next; } catch (e) { /* page object not available */ }
+        document.querySelectorAll('.rm-ai-btn--seasonality').forEach(updateCacheBadge);
+        recalcBusy = false;
+        dispose();
+        showStlModal(next, { fromCache: false });
+      } catch (e) {
+        console.error('[RM AI] STL recalculation failed', e);
+        recalcBusy = false;
+        status.className = 'stl-recalc__status stl-recalc__status--bad';
+        status.textContent = `Recalculation failed: ${describeJobError(e)}`;
+        sync();
+      }
+    }
+
     // ─── Header bar: what this result is based on ────────────────────────────
     function renderMeta() {
       const bar = modalEl.querySelector('#stl-meta');
@@ -1981,6 +2805,7 @@ function monthStartWeeks(isoYear) {
       }
       chip('Backend', versions.length ? versions.join(', ') : 'version not reported', !versions.length);
       chip('UI', UI_VERSION);
+      renderStlControl(bar);
 
       Object.keys(errors).forEach(type => {
         const b = mk('div', 'stl-banner stl-banner--bad',
@@ -2030,8 +2855,98 @@ function monthStartWeeks(isoYear) {
       return b;
     }
 
+    // ── Time Series 'Variables' list (replaces the chart legend) ──
+    // A series is remembered by a key that stays the same when the DCP / departure / model tag in its label changes.
+    const tsKey = ds => ds._key || ds.label;
+    const tsInList = ds => ds.label !== 'YoY lower';                 // drawn with 'YoY range'; never listed
+    const tsShown = ds => !tsHidden.has(ds.label === 'YoY lower' ? 'YoY range (by year)' : tsKey(ds));
+    function tsVarsBtnText() {
+      const n = tsHidden.size;
+      return n ? `Variables (${n} hidden) ▾` : 'Variables ▾';
+    }
+    // Apply the hidden set to every Time Series chart (single + expand mode)
+    function applyTsHidden() {
+      allTsCharts().forEach(ch => {
+        ch.data.datasets.forEach((ds, i) => ch.setDatasetVisibility(i, tsShown(ds)));
+        ch.update('none');
+      });
+      doc().querySelectorAll('.stl-vars__btn').forEach(b => { b.textContent = tsVarsBtnText(); });
+    }
+    // Small sample of how the series is drawn: dot, line (dashed or not) or band
+    function tsSwatch(ds, item) {
+      const sw = mk('span', 'stl-vars__sw'), i = mk('i');
+      const col = v => (typeof v === 'string' ? v : '#94a3b8');
+      if (ds.showLine === false) {
+        i.style.cssText = `width:8px;height:8px;border-radius:50%;background:${col(item?.fillStyle ?? ds.backgroundColor)}`;
+      } else if ((ds.borderWidth ?? 3) === 0) {
+        i.style.cssText = `width:20px;height:8px;border-radius:2px;background:${col(ds.backgroundColor)}`;
+      } else {
+        const dash = Array.isArray(ds.borderDash) && ds.borderDash.length ? 'dashed' : 'solid';
+        i.style.cssText = `width:20px;height:0;border-top:${Math.max(2, Math.min(3, ds.borderWidth || 2))}px ${dash} ${col(item?.strokeStyle ?? ds.borderColor)}`;
+      }
+      sw.appendChild(i);
+      return sw;
+    }
+    function variablesControl(getChart) {
+      const wrap = mk('span', 'stl-vars');
+      const btn = mk('button', 'stl-vars__btn', tsVarsBtnText());
+      btn.type = 'button';
+      btn.title = 'Choose which series are drawn on the chart';
+      const pop = mk('div', 'stl-vars__pop');
+      wrap.append(btn, pop);
+      const fill = () => {
+        pop.innerHTML = '';
+        const ch = getChart();
+        const sets = ch ? ch.data.datasets : [];
+        if (!sets.length) { pop.appendChild(mk('div', 'stl-vars__item', 'No series on this chart.')); return; }
+        let labels = [];
+        try { labels = Chart.defaults.plugins.legend.labels.generateLabels(ch); } catch (e) { /* plain swatches */ }
+        const acts = mk('div', 'stl-vars__actions');
+        const all = mk('button', 'stl-link', 'Show all'), none = mk('button', 'stl-link', 'Hide all');
+        all.type = none.type = 'button';
+        all.addEventListener('click', () => { sets.filter(tsInList).forEach(ds => tsHidden.delete(tsKey(ds))); applyTsHidden(); fill(); });
+        none.addEventListener('click', () => { sets.filter(tsInList).forEach(ds => tsHidden.add(tsKey(ds))); applyTsHidden(); fill(); });
+        acts.append(all, none);
+        pop.appendChild(acts);
+        sets.forEach((ds, idx) => {
+          if (!tsInList(ds)) return;
+          const on = !tsHidden.has(tsKey(ds));
+          const row = mk('label', 'stl-vars__item' + (on ? '' : ' stl-vars__item--off'));
+          const cb = mk('input');
+          cb.type = 'checkbox';
+          cb.checked = on;
+          cb.addEventListener('change', () => {
+            if (cb.checked) tsHidden.delete(tsKey(ds)); else tsHidden.add(tsKey(ds));
+            row.classList.toggle('stl-vars__item--off', !cb.checked);
+            applyTsHidden();
+          });
+          row.append(cb, tsSwatch(ds, labels.find(l => l.datasetIndex === idx)), mk('span', 'stl-vars__text', ds.label));
+          pop.appendChild(row);
+        });
+      };
+      const close = () => {
+        wrap.classList.remove('stl-vars--open');
+        try { doc().removeEventListener('mousedown', onDown, true); doc().removeEventListener('keydown', onKey, true); } catch (e) { /* window gone */ }
+        if (tsVarsOpen?.close === close) tsVarsOpen = null;
+      };
+      const onDown = e => { if (!wrap.contains(e.target)) close(); };
+      const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (wrap.classList.contains('stl-vars--open')) { close(); return; }
+        tsVarsOpen?.close();
+        fill();
+        wrap.classList.add('stl-vars--open');
+        doc().addEventListener('mousedown', onDown, true);
+        doc().addEventListener('keydown', onKey, true);
+        tsVarsOpen = { close };
+      });
+      return wrap;
+    }
+
     // Status strip: reliability badge, method ladder and the top reasons
-    function renderStatus(slot, ass) {
+    // opts.variables: () => chart — adds the Time Series 'Variables' button before 'How to read this'
+    function renderStatus(slot, ass, opts = {}) {
       slot.innerHTML = '';
       const strip = mk('div', `stl-status stl-status--${ass.level}`);
       const badge = mk('span', `stl-badge stl-badge--${ass.level}`, ass.label);
@@ -2053,6 +2968,7 @@ function monthStartWeeks(isoYear) {
         strip.appendChild(more);
       }
       if (!ass.reasons.length) strip.appendChild(mk('span', 'stl-status__reason', 'No issues detected.'));
+      if (opts.variables) strip.appendChild(variablesControl(opts.variables));
       strip.appendChild(guideLink());
       slot.appendChild(strip);
     }
@@ -2102,6 +3018,21 @@ function dcpWeekSegments(dcp = elDcp.value) {
     // observed days, for Lambda and for Alpha, i.e. % above/below trend. Points are robust-standardised
     // (median / MAD), clipped at ±4, and grouped with k-means (k-means++ start, 3 runs, best kept).
     let chartWc = null;
+    // Esc stops drawing. One listener, on the document the modal is in now (main page or pop-out).
+    let drawEsc = null;                                          // { doc, fn }
+    function unbindDrawEsc() {
+      if (!drawEsc) return;
+      try { drawEsc.doc.removeEventListener('keydown', drawEsc.fn); } catch (e) { /* window gone */ }
+      drawEsc = null;
+    }
+    function bindDrawEsc() {
+      const d = doc();
+      if (drawEsc?.doc === d) return;
+      unbindDrawEsc();
+      const fn = e => { if (e.key === 'Escape' && wcState.draw.tool) { wcState.draw.tool = null; wcState.draw.sync?.(); } };
+      d.addEventListener('keydown', fn);
+      drawEsc = { doc: d, fn };
+    }
     const wcState = { draw: { tool: null, shapes: [], sig: '' }, week: 'cal', autoK: true, k: 4, picked: null, fc: 'system', colorBy: 'group', dep: 'all' };   // fc: 'system' | 'influenced'; colorBy: group | fuzzy | lambda | alpha | devL | devA
     const wcCache = new Map();
 
@@ -2124,7 +3055,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
       if (!h?.dates) return acc;
       const dowF = d.dow_factors || null;
       h.dates.forEach((s, i) => {
-        const t = Date.parse(s), a = h.actual?.[i], tr = h.trend?.[i];
+        const t = dayMs(s), a = h.actual?.[i], tr = h.trend?.[i];
         if (!Number.isFinite(t) || a == null || !Number.isFinite(a) || a === 0 || !(tr > 0)) return;
         const k = (new Date(t).getUTCDay() + 6) % 7;
         const f = dowF ? (dowF[k] ?? dowF[String(k)]) : 1;
@@ -3080,10 +4011,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
         };
         ov.addEventListener('pointerup', end);
         ov.addEventListener('contextmenu', e => { e.preventDefault(); wcState.draw.tool = null; syncDrawUi(); });   // right-click: stop drawing
-        if (!modalEl.dataset.wcDrawEsc) {
-          modalEl.dataset.wcDrawEsc = '1';
-          doc().addEventListener('keydown', e => { if (e.key === 'Escape' && wcState.draw.tool) { wcState.draw.tool = null; wcState.draw.sync?.(); } });
-        }
+        bindDrawEsc();
         ov.addEventListener('pointercancel', end);
       } else {
         wcState.draw.tool = null;
@@ -3487,7 +4415,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
       return list;
     }
     // One item: heading, caution ribbon, chart canvas (+ optional note)
-    function multiItem(list, dcp, dep, withNote) {
+    function multiItem(list, dcp, dep, withNote, statusOpts) {
       const item = mk('div', 'stl-multi__item');
       const head = mk('div', 'stl-multi__head', expandMode === 'deps' ? depLabel(dep) : `DCP ${dcp}`);
       const sub = mk('span');
@@ -3500,7 +4428,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
       const note = withNote ? mk('div', 'stl-note') : null;
       if (note) item.appendChild(note);
       list.appendChild(item);
-      renderStatus(status, assessFor(curType(), dcp, dep));
+      renderStatus(status, assessFor(curType(), dcp, dep), statusOpts);
       return { head, sub, canvas, note };
     }
     function setInfLabel(el, infPct, nInf) {
@@ -3530,7 +4458,8 @@ function dcpWeekSegments(dcp = elDcp.value) {
       if (!expandMode) {
         multiList(tsCanvas, false);
         const dcp = elDcp.value, dep = elDep.value;
-        renderStatus(modalEl.querySelector('#ts-status'), assessFor(curType(), dcp, dep));
+        tsVarsOpen?.close();
+        renderStatus(modalEl.querySelector('#ts-status'), assessFor(curType(), dcp, dep), { variables: () => chartTs });
         const r = drawTs(tsCanvas, dcp, dep);
         const excluded = r.d?.data_quality?.excluded_count;
         subEl.textContent = r.d && !r.d.error
@@ -3549,9 +4478,12 @@ function dcpWeekSegments(dcp = elDcp.value) {
         setInfLabel(elTsInf, null, 0);
         elCmp.style.display = 'none';   // compare overlay is single-series only
         if (!pairs.length) list.appendChild(mk('div', 'stl-empty-state', 'No series available.'));
+        tsVarsOpen?.close();
         pairs.forEach(({ dcp, dep }) => {
-          const it = multiItem(list, dcp, dep, false);
+          let itChart = null;
+          const it = multiItem(list, dcp, dep, false, { variables: () => itChart });
           const r = drawTs(it.canvas, dcp, dep);
+          itChart = r.chart || null;
           const excluded = r.d?.data_quality?.excluded_count;
           it.sub.textContent = excluded ? `· ${excluded} zero/invalid excluded` : '';
           const inf = mk('span', 'stl-ts-inf');
@@ -3568,149 +4500,143 @@ function dcpWeekSegments(dcp = elDcp.value) {
       elWeightedAlpha.disabled = analysisType !== 'alpha';
     }
 
-    // ── Auto YoY pattern (departure-time level) ──
-    // Validate additive vs multiplicative seasonality on the latest two historical years before projecting it.
-    // The older year's effect predicts the newer year. Multiplicative is accepted only with enough matched days
-    // and a material MAE improvement; otherwise use the average additive residual. ALL is selected per leaf.
+    // ── Auto YoY pattern ──
+    // Straight from the Weekly Seasonality chart of the same series (dcp, dep — ALL included): Historical Mean of the
+    // ISO week, in the chart's scale. Absolute: trend forecast + mean; Relative: trend forecast × (1 + mean).
+    // Read back like the engine's forecast_derived (÷ weekday factor − trend forecast, mean per ISO week) it returns
+    // exactly the Historical Mean. Band = mean ± 1σ (hidden when the chart hides its band).
     // Returns the YoY lower / range / line datasets for one Time Series chart ([] when off or no data).
-    function buildYoyDatasets({ dcp, dep, histDates, histMap, fcDates, fcValues, msToDay, factorAt, smooth, lambdaWeightAt, smoothTag }) {
+    function buildYoyDatasets({ dcp, dep, histMap, fcDates, fcValues, factorAt, smooth, lambdaWeightAt, smoothTag }) {
       const out = [];
-      if (!showYoy || !fcDates.length || !histDates.length) return out;
+      if (!showYoy || !fcDates.length) return out;
+      const d = storeFor(curType())[`dcp${dcp}_${dep}`];
+      const rel = scaleMode === 'relative';
+      const hist = (rel ? d?.relative_weekly_seasonality : d?.weekly_seasonality)?.historical;
+      if (!hist?.weeks) return out;
+      const mean = wkMap(hist, 'mean'), sd = wkMap(hist, 'std');
+      const showBand = assessFor(curType(), dcp, dep).level !== 'bad';
       const AMBER = '217, 119, 6';
-      const dayKey = t => new Date(t).toISOString().slice(0, 10);
-      const firstHist = Math.min(...histDates);
-      const maxYears = Math.max(1, Math.ceil((fcDates[fcDates.length - 1] - firstHist) / (365.25 * DAY)));
-      const homolog = (t, y) => {                                 // holiday-aligned, else nearest same weekday y years back
-        const hol = holAlignDay(t, y);
-        if (hol) return hol.t;
-        const d0 = new Date(t);
-        const same = Date.UTC(d0.getUTCFullYear() - y, d0.getUTCMonth(), Math.min(d0.getUTCDate(), 28)) +
-                     (d0.getUTCDate() > 28 ? (d0.getUTCDate() - 28) * DAY : 0);
-        let off = (d0.getUTCDay() - new Date(same).getUTCDay() + 7) % 7;   // 0..6 forward
-        if (off > 3) off -= 7;                                    // −3..+3 → nearest
-        return same + off * DAY;
-      };
-      // The trend is weekday-adjusted, so compare it with actual ÷ weekday factor.
-      // Keep both effect forms so the backtest can decide which relationship is supported by history.
-      const profileMap = ser => {                                 // day → { adj, tr, add, ratio }
-        const m = new Map(), h = ser?.historical;
-        if (!h?.dates) return m;
-        const fF = ser.dow_factors || null;
-        h.dates.forEach((ds, i) => {
-          const a = h.actual?.[i], tr = h.trend?.[i];
-          // Zero actuals are real observations. A non-positive trend can support additive but not multiplicative seasonality.
-          if (a == null || !Number.isFinite(a) || tr == null || !Number.isFinite(tr)) return;
-          const k = (new Date(ds).getUTCDay() + 6) % 7;
-          const fv = fF ? (fF[k] ?? fF[String(k)]) : 1;
-          const adj = a / (fv > 0 ? fv : 1);
-          m.set(normDate(ds), { adj, tr, add: adj - tr, ratio: tr > 0 ? adj / tr : null });
-        });
-        return m;
-      };
-      const VALIDATE_MIN = 20;
-      const MULT_GAIN = 0.05;
-      const latestHist = Math.max(...histDates);
-      const recentStart = latestHist - 370 * DAY;                  // newer side of the latest two-year comparison
-      const validateForm = profile => {
-        let n = 0, addErr = 0, multErr = 0;
-        profile.forEach((cur, ds) => {
-          const t = new Date(ds + 'T00:00:00Z').getTime();
-          if (!Number.isFinite(t) || t < recentStart || t > latestHist || !(cur.tr > 0)) return;
-          const prev = profile.get(dayKey(homolog(t, 1)));
-          if (!prev || prev.ratio == null || !Number.isFinite(prev.ratio)) return;
-          const addPred = cur.tr + prev.add;
-          const multPred = cur.tr * prev.ratio;
-          addErr += Math.abs(cur.adj - addPred);
-          multErr += Math.abs(cur.adj - multPred);
-          n++;
-        });
-        const addMae = n ? addErr / n : null;
-        const multMae = n ? multErr / n : null;
-        const multiplicative = n >= VALIDATE_MIN && Number.isFinite(multMae) && Number.isFinite(addMae) &&
-          multMae < addMae * (1 - MULT_GAIN);
-        return { mode: multiplicative ? 'multiplicative' : 'additive', n, addMae, multMae };
-      };
-      const leafDeps = dep === 'ALL' ? allDeps.filter(x => x !== 'ALL') : [dep];
-      const store = storeFor(curType());
-      const leaves = leafDeps.map(dp => {
-        const ser = store[`dcp${dcp}_${dp}`];
-        const profile = profileMap(ser);
-        return { dp, ser, profile, validation: validateForm(profile) };
-      }).filter(l => l.profile.size);
-      const sysLambda = (dp, t) => {
-        const v = seriesValueAt(byDcpLambda[`dcp${dcp}_${dp}`]?.system_forecast, 'values', msToDay.get(t) || dayKey(t));
-        return v > 0 && Number.isFinite(v) ? v : 0;
-      };
-      const isAlphaAll = analysisType === 'alpha' && dep === 'ALL';
+      const level = (tf, e) => rel ? tf * (1 + e) : tf + e;       // trend forecast + seasonal effect, weekday-adjusted
       const yLo = [], yHi = [], yMid = [];
-      const yearsUsed = new Set();
       fcDates.forEach((t, i) => {
         if (histMap.has(t)) return;                               // forecast horizon only
         const tf = fcValues[i];
         if (tf == null || !Number.isFinite(tf)) return;
-        const byYear = new Map();                                 // y → aggregated correction (for the band)
-        let mean = 0, wSum = 0, anyLeaf = false;
-        leaves.forEach(({ dp, ser, profile, validation }) => {
-          const effects = [];
-          const leafTf0 = seriesValueAt(ser?.trend_forecast, 'values', msToDay.get(t) || dayKey(t));
-          const leafTf = Number.isFinite(leafTf0) ? leafTf0 : (leaves.length === 1 ? tf : null);
-          for (let y = 1; y <= maxYears; y++) {
-            const h = homolog(t, y);
-            if (h < firstHist - 7 * DAY) break;
-            const p = profile.get(dayKey(h));
-            if (!p) continue;
-            const effect = validation.mode === 'multiplicative'
-              ? (Number.isFinite(leafTf) && p.ratio != null && Number.isFinite(p.ratio) ? leafTf * (p.ratio - 1) : null)
-              : p.add;
-            if (effect == null || !Number.isFinite(effect)) continue;
-            effects.push(effect); yearsUsed.add(y);
-            const w = isAlphaAll ? sysLambda(dp, t) : 1;
-            const e = byYear.get(y) || { s: 0, w: 0 };
-            e.s += w * effect; e.w += w; byYear.set(y, e);
-          }
-          if (!effects.length) return;
-          const avg = effects.reduce((a2, b2) => a2 + b2, 0) / effects.length;
-          const w = isAlphaAll ? sysLambda(dp, t) : 1;
-          if (isAlphaAll && !(w > 0)) return;
-          mean += w * avg; wSum += w; anyLeaf = true;
-        });
-        if (!anyLeaf) return;
-        const avgRes = isAlphaAll ? mean / wSum : mean;          // correction: Lambda sum; Alpha weighted mean
-        const perYear = [...byYear.values()].filter(e => !isAlphaAll || e.w > 0).map(e => isAlphaAll ? e.s / e.w : e.s);
+        const w = isoWeekYear(new Date(t).toISOString().slice(0, 10)).week;
+        const m = mean[w];
+        if (m == null || !Number.isFinite(m)) return;
         const fT = factorAt(t);                                   // back to the actual scale; smoothing divides it out again
-        yMid.push({ x: t, y: (tf + avgRes) * fT });
-        if (perYear.length) {
-          yLo.push({ x: t, y: (tf + Math.min(...perYear)) * fT });
-          yHi.push({ x: t, y: (tf + Math.max(...perYear)) * fT });
+        yMid.push({ x: t, y: level(tf, m) * fT });
+        const s = sd[w];
+        if (showBand && s != null && Number.isFinite(s)) {
+          yLo.push({ x: t, y: level(tf, m - s) * fT });
+          yHi.push({ x: t, y: level(tf, m + s) * fT });
         }
       });
-      if (yMid.length) {
-        // Same smoothing as the other lines: weekday-adjusted, SMOOTH_WINDOW_DAYS mean + SMOOTH_PASS2_DAYS
-        // (lambda-weighted for Alpha when "Weighted average" is on, using the system Lambda as weight)
-        const sm = arr => smooth(arr.map(p => ({ x: p.x, y: p.y / factorAt(p.x),
-          w: analysisType === 'alpha' ? lambdaWeightAt(p.x, 'system') : 1 })));
-        const nY = yearsUsed.size;
-        const nMult = leaves.filter(l => l.validation.mode === 'multiplicative').length;
-        const nAdd = leaves.length - nMult;
-        const one = leaves.length === 1 ? leaves[0].validation : null;
-        //const mae = v => Number.isFinite(v) ? Number(v.toPrecision(3)).toString() : 'n/a';
-        const modelTag = one
-          ? `${one.mode}${one.mode === 'additive' ? ' fallback' : ' validated'};`
-          : `auto: ${nMult} multiplicative, ${nAdd} additive fallback`;
-        if (yLo.length) {
-          out.push({ _yoyBand: true, label: 'YoY lower', data: sm(yLo),
-            borderWidth: 0, pointRadius: 0, fill: false, order: 7 });
-          out.push({ _yoyBand: true, label: 'YoY range (by year)', data: sm(yHi),
-            borderWidth: 0, pointRadius: 0, fill: '-1', backgroundColor: `rgba(${AMBER}, 0.15)`, order: 7 });
-        }
-        out.push({ label: `Auto YoY pattern(${modelTag}; ${smoothTag})`, data: sm(yMid),
-          borderColor: `rgb(${AMBER})`, backgroundColor: 'transparent', borderWidth: 2, borderDash: [5, 3],
-          pointRadius: 0, order: 1 });
+      if (!yMid.length) return out;
+      // Same smoothing as the other lines: weekday-adjusted, SMOOTH_WINDOW_DAYS mean + SMOOTH_PASS2_DAYS
+      const sm = arr => smooth(arr.map(p => ({ x: p.x, y: p.y / factorAt(p.x),
+        w: analysisType === 'alpha' ? lambdaWeightAt(p.x, 'system') : 1 })));
+      if (yLo.length) {
+        out.push({ _yoyBand: true, label: 'YoY lower', data: sm(yLo),
+          borderWidth: 0, pointRadius: 0, fill: false, order: 7 });
+        out.push({ _yoyBand: true, label: 'YoY range (by year)', data: sm(yHi),
+          borderWidth: 0, pointRadius: 0, fill: '-1', backgroundColor: `rgba(${AMBER}, 0.15)`, order: 7 });
       }
+      out.push({ _key: 'Auto YoY pattern', label: `Auto YoY pattern (weekly Historical Mean, ${rel ? 'relative' : 'absolute'}; ${smoothTag})`,
+        data: sm(yMid), borderColor: `rgb(${AMBER})`, backgroundColor: 'transparent', borderWidth: 2, borderDash: [5, 3],
+        pointRadius: 0, order: 1 });
       return out;
     }
 
     // Draws one Time Series chart for (dcp, dep) on `canvas`
+    // Holiday markers for one Time Series chart: POS holidays in the plotted range, relevance from this series' history
+    function buildHolidayMarks(ser, allDates) {
+      if (!showHolidays || !holCountries.size || !allDates.length) return [];
+      const t0 = allDates[0], t1 = allDates[allDates.length - 1];
+      // daily log gap actual vs trend (weekday-adjusted), then 3-day centred mean
+      const h = ser?.historical || {}, fF = ser?.dow_factors || null, r = new Map();
+      (h.dates || []).forEach((ds, i) => {
+        const a = h.actual?.[i], tr = h.trend?.[i], t = dayMs(ds);
+        if (!(a > 0) || !(tr > 0) || !Number.isFinite(t)) return;
+        const k = (new Date(t).getUTCDay() + 6) % 7, fv = fF ? (fF[k] ?? fF[String(k)]) : 1;
+        r.set(t, Math.log(a / (fv > 0 ? fv : 1) / tr));
+      });
+      const sm = new Map();
+      r.forEach((v, t) => {
+        let s = 0, n = 0;
+        for (const o of [-1, 0, 1]) { const x = r.get(t + o * HDAY); if (x != null) { s += x; n++; } }
+        if (n >= 2) sm.set(t, s / n);
+      });
+      const med = arr => { const v = [...arr].sort((x, y) => x - y), n = v.length; return n ? (n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2) : NaN; };
+      // one occurrence → { z, dev, off } (peak vs the 3 weeks around) or null without enough history
+      const occurrence = hol => {
+        const s0 = hol.t - (hol.d[0] + HOL_MARK_NEAR) * HDAY, s1 = hol.t + (hol.d[1] + HOL_MARK_NEAR) * HDAY;
+        const near = [], base = [];
+        for (let t = s0 - HOL_MARK_BASE * HDAY; t <= s1 + HOL_MARK_BASE * HDAY; t += HDAY) {
+          const v = sm.get(t);
+          if (v == null) continue;
+          if (t >= s0 && t <= s1) near.push({ t, v }); else base.push(v);
+        }
+        if (near.length < 5 || base.length < 20) return null;
+        const lvl = med(base), sd = 1.4826 * med(base.map(v => Math.abs(v - lvl)));
+        if (!(sd > 0)) return null;
+        let pk = near[0];
+        for (const p of near) if (Math.abs(p.v - lvl) > Math.abs(pk.v - lvl)) pk = p;
+        return { z: Math.abs(pk.v - lvl) / sd, dev: Math.exp(pk.v - lvl) - 1, off: Math.round((pk.t - hol.t) / HDAY) };
+      };
+      const y0 = new Date(t0).getUTCFullYear(), y1 = new Date(t1).getUTCFullYear();
+      const occ = [];
+      for (let y = y0 - 1; y <= y1 + 1; y++) {
+        for (const hol of holidaysInYear(y)) {
+          if (hol.t < t0 - 3 * HDAY || hol.t > t1 + 3 * HDAY) continue;
+          occ.push({ hol, res: occurrence(hol) });
+        }
+      }
+      // relevance per holiday id = median over its occurrences with history
+      const byId = new Map();
+      occ.forEach(o => { if (o.res) { if (!byId.has(o.hol.id)) byId.set(o.hol.id, []); byId.get(o.hol.id).push(o); } });
+      const lastHist = h.dates?.length ? dayMs(h.dates[h.dates.length - 1]) : -Infinity;
+      const fmtD = ds => { const dt = new Date(ds + 'T00:00:00Z'); return `${weekdayOf(ds)} ${dt.getUTCDate()} ${MONTHS[dt.getUTCMonth()]} ${dt.getUTCFullYear()}`; };
+      const offTxt = o => o === 0 ? 'on the day' : `${Math.abs(o)} day${Math.abs(o) > 1 ? 's' : ''} ${o < 0 ? 'before' : 'after'}`;
+      const pct = v => `${v >= 0 ? '+' : '−'}${Math.abs(v * 100).toFixed(0)}%`;
+      const rank = { unknown: 0, low: 1, medium: 2, high: 3 };
+      const items = occ.map(({ hol, res }) => {
+        const hist = byId.get(hol.id) || [];
+        const zs = hist.map(o => o.res.z), score = zs.length ? med(zs) : null;
+        const sameWay = hist.every(o => Math.sign(o.res.dev) === Math.sign(hist[0].res.dev));   // peak vs dip agrees across years
+        const level = score == null ? 'unknown' : !sameWay ? 'low'
+          : score >= HOL_MARK_HIGH ? 'high' : score >= HOL_MARK_MID ? 'medium' : 'low';
+        const future = hol.t > lastHist;
+        const days = [...hol.days].sort((p, q) => p.date.localeCompare(q.date));
+        const name = `${hol.name}${holCountries.size > 1 ? ` (${hol.cs.join(', ')})` : ''}`;
+        const dateLines = days.length === 1 ? [fmtD(days[0].date)] : days.map(z => `${z.name}: ${fmtD(z.date)}`);
+        const relLines = [score == null ? 'Relevance: not enough history around it'
+          : `Relevance: ${level} (peak ${score.toFixed(1)}× normal spread, ${zs.length === 1 ? '1 year' : `median of ${zs.length} years`}` +
+            `${sameWay ? '' : '; peak and dip in different years'})`];
+        if (res && !future) relLines.push(`${new Date(hol.t).getUTCFullYear()} (this one): ${pct(res.dev)} vs trend, ${offTxt(res.off)}`);
+        hist.filter(o => o.hol !== hol).sort((p, q) => q.hol.t - p.hol.t).slice(0, 4).forEach(o =>
+          relLines.push(`${new Date(o.hol.t).getUTCFullYear()}: ${pct(o.res.dev)} vs trend, ${offTxt(o.res.off)}`));
+        return { t: hol.t, d: hol.d, level, score: score ?? -1, future, moving: hol.rank < 3, names: [name], dateLines, relLines };
+      }).sort((p, q) => p.t - q.t);
+      // holidays within HOL_MARK_MERGE days → one marker (relevance and history of the stronger one)
+      const merged = [];
+      for (const it of items) {
+        const m = merged[merged.length - 1];
+        if (m && it.t - m.tLast <= HOL_MARK_MERGE * HDAY) {
+          m.names.push(...it.names); m.dateLines.push(...it.dateLines); m.tLast = it.t;
+          m.d = [Math.max(m.d[0], (m.t - it.t) / HDAY + it.d[0]), Math.max(m.d[1], (it.t - m.t) / HDAY + it.d[1])];
+          if (rank[it.level] > rank[m.level] || (it.level === m.level && it.score > m.score)) {
+            m.level = it.level; m.score = it.score; m.relLines = it.relLines;
+          }
+          m.future = m.future && it.future;
+          m.moving = m.moving || it.moving;
+        } else merged.push({ ...it, names: [...it.names], dateLines: [...it.dateLines], tLast: it.t });
+      }
+      return merged.map(m => ({ t: m.t, d: m.d, level: m.level, future: m.future, moving: m.moving,
+        lines: [m.names.join(' + '), ...m.dateLines, ...(m.moving ? ['Moving holiday: date changes every year'] : []), ...m.relLines, ...(m.future ? ['Future date: relevance from past years'] : [])] }));
+    }
+
     function drawTs(canvas, dcp, dep) {
       dcp = String(dcp);
       const d = storeFor(curType())[`dcp${dcp}_${dep}`] || null;
@@ -3726,7 +4652,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
       // ms → 'YYYY-MM-DD' as written by the backend (avoids timezone shifts when a date is clicked)
       const msToDay = new Map();
       const toMs = (arr) => (arr || []).map(s => {
-        const t = new Date(s).getTime();
+        const t = dayMs(s);
         if (!msToDay.has(t)) msToDay.set(t, normDate(s));
         return t;
       });
@@ -3910,6 +4836,64 @@ function dcpWeekSegments(dcp = elDcp.value) {
           borderColor: 'rgb(0, 0, 0)', backgroundColor: 'transparent',
           borderWidth: 2, borderDash: [6, 4], pointRadius: 0, spanGaps: false, order: 1 }
       ];
+      // Selected weekday only (Highlight weekday):
+      //   Trend / Trend forecast = the engine run on that weekday's rows only (weekdayRun), not a rescaled overall trend.
+      //   Actual / System forecast = same method as the all-days lines (centred mean + 2nd pass; lambda-weighted
+      //   for Alpha when Weighted average is on), using only that weekday, window × WEEKDAY_WINDOW_SCALE.
+      const weekdaySets = [];
+      if (highlightDow !== '') {
+        const hd = +highlightDow, wd = WEEKDAYS[hd];
+        const isDay = p => dowOf(p.x) === hd;
+        const hasY = p => p.y != null && Number.isFinite(p.y);
+        const DARK_GREEN = '0, 100, 0';
+
+        // Engine on this weekday only
+        const run = weekdayRun(analysisType, hd);
+        const w = run.status === 'done' ? run.result.by_dcp?.[`dcp${dcp}_${dep}`] : null;
+        elTsDowNote.textContent =
+          run.status === 'running' ? `calculating ${wd} trend…` :
+          run.status === 'error'   ? `${wd} trend: ${run.error}` :
+          !w || w.error            ? `${wd} trend: ${w?.error ? friendlyError(w.error) : 'no series for this DCP / departure time'}` : '';
+        if (w && !w.error) {
+          const series = (dates, vals) => (dates || []).map((ds, i) => ({ x: dayMs(ds), y: vals?.[i] }))
+            .filter(p => Number.isFinite(p.x) && isDay(p) && hasY(p)).sort((a, b) => a.x - b.x);
+          weekdaySets.push(
+            { _weekday: true, label: `Trend (${wd} only, own engine run)`, data: series(w.historical?.dates, w.historical?.trend),
+              borderColor: `rgb(${DARK_GREEN})`, backgroundColor: 'transparent',
+              borderWidth: 2, pointRadius: 0, order: 0 },
+            { _weekday: true, label: `Trend Forecast (${wd} only, own engine run)`, data: series(w.trend_forecast?.dates, w.trend_forecast?.values),
+              borderColor: `rgb(${DARK_GREEN})`, backgroundColor: 'transparent',
+              borderWidth: 2, borderDash: [6, 4], pointRadius: 0, order: 0 });
+        }
+
+        // Smoothed actual / system forecast of this weekday (from the loaded data, no engine needed)
+        const halfDay = half * WEEKDAY_WINDOW_SCALE;
+        const smoothDay = pts => {
+          const first = analysisType === 'alpha' && weightedAlpha
+            ? calendarWeightedMean(pts, halfDay)
+            : calendarMean(pts, halfDay);
+          return SMOOTH_PASS2_DAYS > 0 ? calendarMean(first, SMOOTH_PASS2_DAYS * WEEKDAY_WINDOW_SCALE / 2) : first;
+        };
+        // combined() divides by the weekday factor; one weekday only → back to its observed values
+        const dayPts = (fMap, fVals, source) => combined(fMap, fVals, source).filter(isDay)
+          .map(p => ({ x: p.x, y: p.y == null ? null : p.y * factorAt(p.x), w: p.w }));
+        const sysDay = smoothDay(dayPts(sysFcMap, sysFcValues, 'system'));
+        const actDay = sysDay.filter(p => histMap.has(p.x) && hasY(p));
+        const fcDay  = sysDay.filter(p => !histMap.has(p.x) && sysFcMap.has(p.x) && hasY(p));
+        const tagDay = `${SMOOTH_WINDOW_DAYS}w mean + ${SMOOTH_PASS2_DAYS}w${analysisType === 'alpha' && weightedAlpha ? ', lambda-weighted' : ''}`;
+        weekdaySets.push(
+          { _weekday: true, label: `Actual (${wd} only, ${tagDay})`, data: actDay,
+            borderColor: 'rgb(0, 0, 0)', backgroundColor: 'transparent',
+            borderWidth: 2, borderDash: [3, 3], pointRadius: 0, order: 0 },
+          { _weekday: true, label: `System Forecast (${wd} only, ${tagDay})`, data: fcDay,
+            borderColor: `rgb(${RED})`, backgroundColor: 'transparent',
+            borderWidth: 2, borderDash: [3, 3], pointRadius: 0, order: 0 }
+        );
+        datasets.push(...weekdaySets);
+      } else {
+        elTsDowNote.textContent = '';
+      }
+
       // Compared series (Correlation tab): its observed values on a right-hand axis
       const cmp = !expandMode && compareWith && !(compareWith.dcp === dcp && compareWith.dep === dep)
         ? storeFor(curType())[`dcp${compareWith.dcp}_${compareWith.dep}`] : null;
@@ -3917,21 +4901,21 @@ function dcpWeekSegments(dcp = elDcp.value) {
         const TEAL = '13, 148, 136';
         const cF = cmp.dow_factors || null;
         const cPts = cmp.historical.dates.map((s, i) => {
-          const t = new Date(s).getTime();
+          const t = dayMs(s);
           const v = cmp.historical.actual?.[i];
           const dow = (new Date(t).getUTCDay() + 6) % 7;
           const f = cF ? (cF[dow] ?? cF[String(dow)]) : 1;
           return { x: t, y: v == null || !Number.isFinite(v) || v === 0 ? null : v, adj: v == null || !Number.isFinite(v) || v === 0 ? null : v / (f > 0 ? f : 1) };
         }).sort((a, b) => a.x - b.x);
         const cName = `DCP ${compareWith.dcp} · ${depLabel(compareWith.dep)}`;
-        datasets.push({ label: `${cName} (observed)`, data: cPts.map(p => ({ x: p.x, y: p.y })), yAxisID: 'y2', showLine: false,
+        datasets.push({ _key: 'compare: observed', label: `${cName} (observed)`, data: cPts.map(p => ({ x: p.x, y: p.y })), yAxisID: 'y2', showLine: false,
           pointRadius: dotRadius(1.5, 3.5), pointHoverRadius: 4, pointBorderWidth: 0,
           pointBackgroundColor: dotColor(TEAL), borderColor: `rgba(${TEAL}, ${OPACITY_DOTS})`,
           backgroundColor: `rgba(${TEAL}, ${OPACITY_DOTS})`, order: 6 });
         const cSmooth = SMOOTH_PASS2_DAYS > 0
           ? calendarMean(calendarMean(cPts.map(p => ({ x: p.x, y: p.adj })), half), SMOOTH_PASS2_DAYS / 2)
           : calendarMean(cPts.map(p => ({ x: p.x, y: p.adj })), half);
-        datasets.push({ label: `${cName} (observed, ${SMOOTH_WINDOW_DAYS}d mean + ${SMOOTH_PASS2_DAYS}d)`, data: cSmooth, yAxisID: 'y2',
+        datasets.push({ _key: 'compare: smoothed', label: `${cName} (observed, ${SMOOTH_WINDOW_DAYS}d mean + ${SMOOTH_PASS2_DAYS}d)`, data: cSmooth, yAxisID: 'y2',
           borderColor: `rgb(${TEAL})`, backgroundColor: 'transparent', borderWidth: 2.5, borderDash: [5, 3],
           pointRadius: 0, order: 0 });
       }
@@ -3946,6 +4930,8 @@ function dcpWeekSegments(dcp = elDcp.value) {
       // Sparse series (one or few flight days) are separated by null dates that come from other
       // series. Connect across them instead of leaving isolated, invisible points.
       datasets.forEach(d => { d.spanGaps = true; });
+      // Series switched off in the 'Variables' list start hidden
+      datasets.forEach(d => { d.hidden = !tsShown(d); });
 
       // Shade between influenced and system smoothed lines
       if (SHOW_INFLUENCE_SHADE) {
@@ -3965,7 +4951,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
       };
       const raw = [...finite(dsActual), ...finite(dsSysForecast), ...finite(dsInfForecast)].sort((a, b) => a - b);
       const lineVals = [...finite(dsActualSmooth), ...finite(dsSysSmooth), ...finite(dsInfSmooth),
-                        ...finite(dsTrend), ...finite(dsForecast)];
+                        ...finite(dsTrend), ...finite(dsForecast), ...weekdaySets.flatMap(w => finite(w.data))];
       let bounds = null;
       if (raw.length >= 10) {
         const q1 = quant(raw, 0.25), q3 = quant(raw, 0.75), iqr = q3 - q1, K = 3;
@@ -3984,7 +4970,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
       const chart = new Chart(canvas.getContext('2d'), {
         type: 'line',
         data: { datasets },
-        plugins: [regimeShadePlugin, dcpRangePlugin, todayLinePlugin, homologHoverPlugin],
+        plugins: [regimeShadePlugin, dcpRangePlugin, todayLinePlugin, holidayMarksPlugin, homologHoverPlugin],
         options: {
           responsive: true,
           maintainAspectRatio: false,
@@ -4015,8 +5001,8 @@ function dcpWeekSegments(dcp = elDcp.value) {
             })() },
             todayLine: { x:todayUtc() },
             regimeShade: { window: regimeWindow },
-            legend: { position: 'top', labels: { usePointStyle: true, boxWidth: 8,
-              filter: (item, data) => data.datasets[item.datasetIndex]?.label !== 'YoY lower' } },
+            holidayMarks: { items: buildHolidayMarks(d, allDates) },
+            legend: { display: false },          // series are listed in the 'Variables' button instead
             tooltip: {
               enabled: tsTips,
               filter: ctx => !ctx.dataset._yoyBand,
@@ -4217,7 +5203,14 @@ function dcpWeekSegments(dcp = elDcp.value) {
         msg(errors.lambda ? `Lambda analysis failed: ${errors.lambda}` : 'No backend Lambda series exists for this DCP / departure time.');
         return;
       }
-      if (!demandIdx) demandIdx = buildDemandIndex(demandData);
+      if (!demandIdx) {
+        try { demandIdx = buildDemandIndex(demandData); }
+        catch (e) {
+          console.error('[RM AI] demand index', e);
+          msg(`Demand data could not be read: ${e.message || e}`);
+          return;
+        }
+      }
 
       const {priceMin,priceMax}=demandData;
       const { curves, skipped } = buildDemandCurves(dateStr, dep, dcp, aSer, lSer);
@@ -4235,7 +5228,7 @@ function dcpWeekSegments(dcp = elDcp.value) {
           c.p0Source = `unknown (P0 ≥ ${fmtNum(shared.lowerBound)})`;
         }
       });
-      const p0Spread = shared.n > 1 ? (shared.max - shared.min) / shared.p0 : 0;
+      const p0Spread = shared.n > 1 && shared.p0 > 0 ? (shared.max - shared.min) / shared.p0 : 0;
 
       const observedLower = Math.max(0, priceMin * (1 - DEMAND_PRICE_BELOW_MIN));
       const lowestAlpha = curves.length ? Math.min(...curves.map(c => c.alpha).filter(a => a > 0 && Number.isFinite(a))) : null;
@@ -4496,10 +5489,11 @@ function dcpWeekSegments(dcp = elDcp.value) {
               backgroundColor: 'rgba(26, 115, 232, 0.20)', spanGaps: false },
             { label: 'Historical Mean', data: histMeanArr, borderColor: 'rgb(26, 115, 232)',
               backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 3 },
+            // Chart.js draws higher 'order' first, so Forecast Derived (order 1) sits on top of Influenced Derived (order 2)
             { label: 'Forecast Derived', data: fcMeanArr, borderColor: 'rgb(254, 85, 87)',
-              backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 2 },
+              backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 1 },
             { label: 'Influenced Derived', data: infMeanArr, borderColor: 'rgb(148, 92, 249)',
-              backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 1 }
+              backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, spanGaps: false, order: 2 }
           ]
         },
         options: {
@@ -5105,31 +6099,74 @@ function dcpWeekSegments(dcp = elDcp.value) {
         html += `<text class="quadrant-label" x="${lx + 14}" y="${ly + 9}" fill="#475569">DCP ${d.DCP}</text>`;
       });
       svg.innerHTML = html;
+      svg.style.cssText = `position:absolute; left:0; top:0; width:${width}px; height:${height}px;`;
 
-      points.forEach(p => {
-        const circle = dc.createElementNS(SVG_NS, 'circle');
-        circle.setAttribute('class', 'quadrant-point');
-        circle.setAttribute('cx', xScale(p.x));
-        circle.setAttribute('cy', yScale(p.y));
-        circle.setAttribute('r', 3 + (p.dcp / 16) * 5);
-        circle.setAttribute('fill', dcpColors[p.dcp - 1] || '#999');
-        circle.setAttribute('fill-opacity', p.isHistorical ? 0.9 : 0.5);
-        circle.setAttribute('stroke', '#fff');
-        circle.setAttribute('stroke-width', '1');
+      // Points: drawn on one canvas above the SVG background (thousands of SVG circles with their own
+      // listeners were slow to build and to redraw on resize). One mousemove listener finds the point.
+      const stage = dc.createElement('div');
+      stage.style.cssText = `position:relative; width:${width}px; height:${height}px;`;
+      const canvas = dc.createElement('canvas');
+      const dpr = hostWin().devicePixelRatio || 1;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.cssText = `position:absolute; left:0; top:0; width:${width}px; height:${height}px;`;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+      const QUAD_MAX_R = 8;
+      const drawn = points.map(p => ({ p, cx: xScale(p.x), cy: yScale(p.y), r: 3 + (p.dcp / 16) * 5 }));
+      const paintPoints = hover => {
+        ctx.clearRect(0, 0, width, height);
+        for (const q of drawn) {
+          const big = q === hover;
+          ctx.globalAlpha = big ? 1 : (q.p.isHistorical ? 0.9 : 0.5);
+          ctx.beginPath();
+          ctx.arc(q.cx, q.cy, big ? QUAD_MAX_R : q.r, 0, 2 * Math.PI);
+          ctx.fillStyle = dcpColors[q.p.dcp - 1] || '#999';
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = '#fff';
+          ctx.stroke();
+        }
+      };
+      paintPoints(null);
 
-        circle.addEventListener('mouseenter', (e) => {
-          const r = wrap.getBoundingClientRect();
+      let hovered = null, raf = 0;
+      const hitTest = (x, y) => {                                 // topmost point under the cursor (drawn last)
+        for (let i = drawn.length - 1; i >= 0; i--) {
+          const q = drawn[i], dx = x - q.cx, dy = y - q.cy;
+          if (dx * dx + dy * dy <= q.r * q.r) return q;
+        }
+        return null;
+      };
+      canvas.addEventListener('mousemove', e => {
+        const cx = e.clientX, cy = e.clientY;
+        if (raf) return;
+        raf = hostWin().requestAnimationFrame(() => {
+          raf = 0;
+          const rc = canvas.getBoundingClientRect();
+          const q = hitTest((cx - rc.left) * width / rc.width, (cy - rc.top) * height / rc.height);
+          canvas.style.cursor = q ? 'pointer' : '';
+          if (q !== hovered) { hovered = q; paintPoints(q); }
+          if (!q) { tooltip.style.display = 'none'; return; }
+          const r = wrap.getBoundingClientRect(), p = q.p;
           tooltip.style.display = 'block';
-          tooltip.style.left = (e.clientX - r.left + 10) + 'px';
-          tooltip.style.top = (e.clientY - r.top - 10) + 'px';
+          tooltip.style.left = (cx - r.left + 10) + 'px';
+          tooltip.style.top = (cy - r.top - 10) + 'px';
           tooltip.textContent = `DCP ${p.dcp} · ${p.date}\nα = ${p.x.toFixed(4)} (${p.alphaSource})\nλ = ${p.y.toFixed(1)} (${p.lambdaSource})\nElasticity at p = −p/α (−1 at p = α)`;
         });
-        circle.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
-        svg.appendChild(circle);
+      });
+      canvas.addEventListener('mouseleave', () => {
+        if (raf) { hostWin().cancelAnimationFrame(raf); raf = 0; }
+        tooltip.style.display = 'none';
+        canvas.style.cursor = '';
+        if (hovered) { hovered = null; paintPoints(null); }
       });
 
+      stage.appendChild(svg);
+      stage.appendChild(canvas);
       wrap.innerHTML = '';
-      wrap.appendChild(svg);
+      wrap.appendChild(stage);
       wrap.appendChild(tooltip);
     }
 
@@ -5199,6 +6236,1128 @@ function triageRows(type) {
     (Math.abs(b.infPct) - Math.abs(a.infPct)));
 }
 
+
+// ─── Local AI assistant (test) on Influence Triage ─────────────────────────
+const aiResults = new Map();     // `${type}|${dep}|${dcp}` → { state, raw, parsed, facts, meta, logIdx, error }
+const aiOpenRows = new Set();    // keys whose explanation row is open
+const aiHosts = new Map();       // key → the panel cell currently on screen (the table is rebuilt on every redraw)
+const r1 = v => (v == null || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
+const r2 = v => (v == null || !Number.isFinite(v) ? null : Math.round(v * 100) / 100);
+function seriesInfPct(d) {
+  if (!d || d.error) return null;
+  const sysM = new Map((d.system_forecast?.dates || []).map((t, i) => [t, d.system_forecast.values[i]]));
+  let sS = 0, sI = 0;
+  (d.influenced_forecast?.dates || []).forEach((t, i) => {
+    const s = sysM.get(t), v = d.influenced_forecast.values[i];
+    if (Number.isFinite(s) && Number.isFinite(v)) { sS += s; sI += v; }
+  });
+  return sS ? sI / sS - 1 : null;
+}
+// Every assessed week of one triage row (largest shift first): z before/after, band, influence %, dates, holidays
+function triageWeeks(type, r) {
+  const d = storeFor(type)[`dcp${r.dcp}_${r.dep}`] || {};
+  const root = d.relative_weekly_seasonality || d.weekly_seasonality;
+  const mean = wkMap(root?.historical, 'mean'), sd = wkMap(root?.historical, 'std');
+  const fc = wkMap(root?.forecast_derived, 'mean'), inf = wkMap(root?.influenced_derived, 'mean');
+  // ISO week → dates and raw influence (influenced vs system, summed over the days of the week)
+  const sysM = new Map((d.system_forecast?.dates || []).map((t, i) => [t, d.system_forecast.values[i]]));
+  const wk = new Map();
+  (d.influenced_forecast?.dates || []).forEach((t, i) => {
+    const s = sysM.get(t), v = d.influenced_forecast.values[i];
+    if (!Number.isFinite(s) || !Number.isFinite(v)) return;
+    const ds = String(t).slice(0, 10);
+    const { year, week } = isoWeekYear(ds);
+    let g = wk.get(week);
+    if (!g) { g = { from: ds, to: ds, s: 0, i: 0, year }; wk.set(week, g); }
+    if (ds < g.from) g.from = ds;
+    if (ds > g.to) g.to = ds;
+    g.s += s; g.i += v;
+  });
+  const holidaysIn = (from, to) => {
+    const names = new Set();
+    const y0 = +from.slice(0, 4), y1 = +to.slice(0, 4);
+    for (let y = y0; y <= y1; y++) {
+      try { holidaysInYear(y).forEach(h => h.days.forEach(x => { if (x.date >= from && x.date <= to) names.add(x.name); })); }
+      catch (e) { /* no calendar */ }
+    }
+    return [...names];
+  };
+  const weeks = [];
+  Object.keys(inf).forEach(w => {
+    const m = mean[w], s = sd[w], iv = inf[w], sv = fc[w];
+    if (m == null || !(s > 0) || iv == null || sv == null) return;
+    const zi = (iv - m) / s, zs = (sv - m) / s;
+    const g = wk.get(+w);
+    const out = z => (Math.abs(z) > TRIAGE_K ? 'outside' : 'inside');
+    weeks.push({
+      iso_week: +w,
+      dates: g ? `${g.from} to ${g.to}` : null,
+      influence_pct: g && g.s ? r1((g.i / g.s - 1) * 100) : null,
+      z_system: r2(zs), z_influenced: r2(zi), shift: r2(zi - zs),
+      band_system: out(zs), band_influenced: out(zi),
+      holidays: g ? holidaysIn(g.from, g.to) : [],
+    });
+  });
+  weeks.sort((a, b) => Math.abs(b.shift) - Math.abs(a.shift) || Math.abs(b.z_influenced) - Math.abs(a.z_influenced));
+  return weeks;
+}
+// Fact sheet for one triage row: everything is computed here; the model only reads it.
+function triageFacts(type, r) {
+  const weeks = triageWeeks(type, r);
+  const facts = {
+    market: { OD: meta?.od || null, POS: meta?.filters?.POS || null, compartment: meta?.compartment || null },
+    series: {
+      metric: type === 'alpha' ? 'Alpha (price sensitivity)' : type === 'lambda' ? 'Lambda (demand volume)' : 'forecast',
+      departure_time: depLabel(r.dep), dcp: r.dcp,
+    },
+    series_quality: {
+      level: r.assess.label,
+      notes: (r.assess.reasons || []).filter(x => x.sev === 'bad' || x.sev === 'caution').slice(0, 3).map(x => String(x.text).replace(/<[^>]+>/g, '')),
+    },
+    total_influence_vs_system_pct: r1(r.infPct * 100),
+    script_verdict: {
+      worst_week_verdict: r.worst.text, weeks_with_that_verdict: r.nWorst, weeks_assessed: r.nWeeks,
+      max_abs_z_influenced: r2(r.maxZ), max_shift_sigma: r2(r.maxShift),
+      weeks_outside_after_influence: weeks.filter(x => x.band_influenced === 'outside').length,
+      weeks_outside_before_influence: weeks.filter(x => x.band_system === 'outside').length,
+    },
+    weeks_most_changed: weeks.slice(0, 6),
+  };
+  if (hasBothTypes && type) {
+    const other = type === 'alpha' ? 'lambda' : 'alpha';
+    const op = seriesInfPct(storeFor(other)[`dcp${r.dcp}_${r.dep}`]);
+    facts.other_metric = { metric: other === 'alpha' ? 'Alpha' : 'Lambda',
+      total_influence_vs_system_pct: op == null ? null : r1(op * 100) };
+  }
+  return facts;
+}
+function aiMessages(facts, lang) {
+  return [
+    { role: 'system', content: AI_SYSTEM },
+    { role: 'user', content: `Fact sheet (JSON):\n${JSON.stringify(facts)}\n\n` +
+      `Give your recommendation for this influence as the JSON object.${lang === 'pt' ? ' Write summary, reasons and check_next in European Portuguese.' : ''}` },
+  ];
+}
+const aiLang = () => aiPrefs().lang || 'en';
+const aiBase = () => { const b = aiPrefs().model; return AI_MODELS.some(m => m.base === b) ? b : AI_MODELS[0].base; };
+async function aiCopy(text) {
+  try { await doc().defaultView.navigator.clipboard.writeText(text); return true; }
+  catch (e) {
+    const ta = doc().createElement('textarea');
+    ta.value = text; ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+    doc().body.appendChild(ta); ta.select();
+    let ok = false; try { ok = doc().execCommand('copy'); } catch (err) { /* no clipboard */ }
+    ta.remove();
+    return ok;
+  }
+}
+function aiExportLog() {
+  const log = aiReadLog();
+  if (!log.length) { spToast('The AI test log is empty.', 'info', 3000); return; }
+  const cols = ['time', 'model', 'question', 'od', 'pos', 'metric', 'departure_time', 'dcp', 'influence_pct', 'script_verdict', 'series_quality',
+                'ai_recommendation', 'ai_confidence', 'ai_summary', 'unknown_numbers', 'seconds', 'tokens_per_s', 'rating', 'facts_json'];
+  const q = v => { const s = v == null ? '' : String(v); return /[",;\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const csv = '\uFEFF' + [cols.join(';'), ...log.map(e => cols.map(c => q(e[c])).join(';'))].join('\r\n');
+  const a = doc().createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = `ai-influence-test-${new Date().toISOString().slice(0, 10)}.csv`;
+  doc().body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function buildAiBar() {
+  const bar = mk('div', 'stl-ai-bar');
+  bar.appendChild(mk('span', 'stl-ai-bar__title', '✨ AI assistant (test)'));
+  const sel = mk('select', 'stl-ai-bar__model');
+  AI_MODELS.forEach(m => { const o = mk('option', null, `${m.label} · ~${m.gb} GB`); o.value = m.base; sel.appendChild(o); });
+  sel.value = aiBase();
+  sel.title = 'Model (downloaded once to this browser, then loaded from browser storage)';
+  const lang = mk('select', 'stl-ai-bar__lang');
+  [['en', 'English'], ['pt', 'Português']].forEach(([v, t]) => { const o = mk('option', null, t); o.value = v; lang.appendChild(o); });
+  lang.value = aiLang();
+  const load = mk('button', 'stl-ai-bar__btn');
+  load.type = 'button';
+  const unload = mk('button', 'stl-ai-bar__btn stl-ai-bar__btn--ghost', 'Unload');
+  unload.type = 'button';
+  unload.title = 'Free the graphics memory (the files stay in browser storage)';
+  const exp = mk('button', 'stl-ai-bar__btn stl-ai-bar__btn--ghost', 'Export test log');
+  exp.type = 'button';
+  exp.title = 'Download every answer with your 👍/👎 as CSV (stored in this browser, last 300)';
+  const prog = mk('div', 'stl-ai-bar__prog');
+  const progFill = mk('div', 'stl-ai-bar__fill');
+  prog.appendChild(progFill);
+  const status = mk('span', 'stl-ai-bar__status');
+  const stepsBtn = mk('button', 'stl-ai-bar__link', 'details');
+  stepsBtn.type = 'button';
+  const steps = mk('pre', 'stl-ai-bar__steps');
+  steps.style.display = 'none';
+  stepsBtn.addEventListener('click', () => { steps.style.display = steps.style.display === 'none' ? '' : 'none'; paint(ai); });
+  bar.append(sel, lang, load, unload, exp, prog, status, stepsBtn, makeInfo(
+    '<b>Local AI assistant (test)</b><br>' +
+    'Runs a small language model on this computer\'s graphics card (WebGPU, WebLLM). No data leaves the browser.<br><br>' +
+    'The script computes every number (influence %, z per week, verdict, quality, holidays). The model only reads that fact sheet ' +
+    'and suggests <b>keep / review / reduce</b> with reasons. Numbers it writes that are not in the facts are flagged with ⚠.<br><br>' +
+    'First use downloads the model (about 1–2 GB) to browser storage; later it loads from there. ' +
+    'Rate answers with 👍/👎 and use <b>Export test log</b> to compare against your own decisions.', { left: true }));
+  const wrapBar = mk('div', 'stl-ai-wrap');
+  wrapBar.append(bar, steps);
+
+  sel.addEventListener('change', () => { aiSavePrefs({ model: sel.value }); paint(ai); });
+  lang.addEventListener('change', () => aiSavePrefs({ lang: lang.value }));
+  load.addEventListener('click', () => { aiLoadModel(sel.value).catch(() => {}); });
+  unload.addEventListener('click', () => { aiUnload(); });
+  exp.addEventListener('click', aiExportLog);
+
+  function paint(s) {
+    const want = aiModelId(sel.value, s.gpu);
+    const loaded = s.engine && s.modelId && (s.gpu ? s.modelId === want : true);
+    load.disabled = s.status === 'loading' || s.status === 'busy';
+    load.textContent = s.status === 'loading' ? 'Loading…' : loaded ? 'Loaded ✓' : s.engine ? 'Switch model' : 'Load model';
+    if (loaded) load.disabled = true;
+    unload.style.display = s.engine ? '' : 'none';
+    prog.style.display = s.status === 'loading' ? '' : 'none';
+    progFill.style.width = `${Math.round((s.progress || 0) * 100)}%`;
+    status.textContent = s.status === 'busy' ? 'Writing…' : s.text || 'Not loaded. Click "Load model", or "Explain" on a row.';
+    status.className = `stl-ai-bar__status${s.status === 'error' ? ' stl-ai-bar__status--err' : ''}`;
+    status.title = s.text || '';
+    if (steps.style.display !== 'none') steps.textContent = s.steps.join('\n') || '—';
+  }
+  // one listener per bar (Influence Triage and Ask AI each have one); removed once its bar leaves the page
+  const barListener = s => { if (!wrapBar.isConnected) { ai.listeners.delete(barListener); return; } paint(s); };
+  ai.listeners.add(barListener);
+  paint(ai);
+  return wrapBar;
+}
+
+// Explanation panel under a triage row
+function renderAiPanel(host, key, type, r) {
+  host.innerHTML = '';
+  const res = aiResults.get(key);
+  const card = mk('div', 'stl-ai-card');
+  host.appendChild(card);
+  if (!res) return;
+  if (res.state === 'loading' || res.state === 'writing') {
+    card.appendChild(mk('div', 'stl-ai-card__wait', res.state === 'loading' ? `Loading the model… ${ai.text || ''}` : 'Writing…'));
+    if (res.raw) card.appendChild(mk('pre', 'stl-ai-card__raw', res.raw));
+    return;
+  }
+  if (res.state === 'error') {
+    card.appendChild(mk('div', 'stl-ai-card__err', `AI error: ${res.error}`));
+  } else if (!res.parsed) {
+    card.appendChild(mk('div', 'stl-ai-card__err', 'The model did not return a readable answer. Raw text:'));
+    card.appendChild(mk('pre', 'stl-ai-card__raw', res.raw || '(empty)'));
+  } else {
+    const p = res.parsed;
+    const head = mk('div', 'stl-ai-card__head');
+    head.appendChild(mk('span', `stl-ai-pill stl-ai-pill--${p.recommendation}`, p.recommendation.toUpperCase()));
+    head.appendChild(mk('span', 'stl-ai-card__conf', `confidence: ${p.confidence}`));
+    head.appendChild(mk('span', 'stl-ai-card__meta',
+      `${res.meta.model} · ${res.meta.secs.toFixed(1)} s${res.meta.tps ? ` · ${res.meta.tps.toFixed(1)} tokens/s` : ''}`));
+    card.appendChild(head);
+    if (p.summary) card.appendChild(mk('div', 'stl-ai-card__sum', p.summary));
+    const list = (title, items) => {
+      if (!items.length) return;
+      card.appendChild(mk('div', 'stl-ai-card__cap', title));
+      const ul = mk('ul', 'stl-ai-card__list');
+      items.forEach(t => ul.appendChild(mk('li', null, t)));
+      card.appendChild(ul);
+    };
+    list('Why', p.reasons);
+    list('Check next', p.check_next);
+    if (res.unknown?.length) {
+      card.appendChild(mk('div', 'stl-ai-card__warn',
+        `⚠ Numbers not in the facts (possible mistake): ${res.unknown.join(', ')}`));
+    }
+  }
+  // footer: rating, copy, facts, again
+  const foot = mk('div', 'stl-ai-card__foot');
+  if (res.logIdx != null) {
+    const rate = v => {
+      const log = aiReadLog();
+      const e = log.find(x => x.id === res.logId);
+      if (e) { e.rating = e.rating === v ? '' : v; aiWriteLog(log); res.rating = e.rating; }
+      renderAiPanel(host, key, type, r);
+    };
+    const up = mk('button', `stl-ai-rate${res.rating === 'good' ? ' stl-ai-rate--on' : ''}`, '👍');
+    const dn = mk('button', `stl-ai-rate${res.rating === 'bad' ? ' stl-ai-rate--on' : ''}`, '👎');
+    up.type = dn.type = 'button';
+    up.title = 'Good answer (saved in the test log)';
+    dn.title = 'Wrong or unhelpful answer (saved in the test log)';
+    up.addEventListener('click', () => rate('good'));
+    dn.addEventListener('click', () => rate('bad'));
+    foot.append(up, dn);
+  }
+  const again = mk('button', 'stl-ai-bar__link', 'Ask again');
+  again.type = 'button';
+  again.addEventListener('click', () => aiExplain(key, type, r, host, true));
+  const copy = mk('button', 'stl-ai-bar__link', 'Copy prompt');
+  copy.type = 'button';
+  copy.title = 'Copy the instructions + fact sheet, e.g. to compare with a company-approved AI';
+  copy.addEventListener('click', async () => {
+    const m = aiMessages(res.facts, aiLang());
+    const ok = await aiCopy(`${m[0].content}\n\n${m[1].content}`);
+    copy.textContent = ok ? 'Copied ✓' : 'Copy failed';
+    setTimeout(() => { copy.textContent = 'Copy prompt'; }, 1500);
+  });
+  const factsD = mk('details', 'stl-ai-card__facts');
+  factsD.appendChild(mk('summary', null, 'Facts sent to the model'));
+  factsD.appendChild(mk('pre', null, JSON.stringify(res.facts, null, 2)));
+  foot.append(again, copy);
+  card.append(foot, factsD);
+}
+
+async function aiExplain(key, type, r, host, force) {
+  const facts = triageFacts(type, r);
+  if (!force && aiResults.get(key)?.state === 'done') { renderAiPanel(host, key, type, r); return; }
+  const res = { state: 'loading', facts, raw: '' };
+  aiResults.set(key, res);
+  const repaint = () => { const h = aiHosts.get(key) || host; if (h.isConnected) renderAiPanel(h, key, type, r); };
+  const onAi = () => { if (res.state === 'loading') repaint(); };
+  ai.listeners.add(onAi);
+  repaint();
+  try {
+    const base = aiBase();
+    if (!ai.engine || (ai.gpu && ai.modelId !== aiModelId(base, ai.gpu))) await aiLoadModel(base);
+    res.state = 'writing'; repaint();
+    let last = 0;
+    const out = await aiChat(aiMessages(facts, aiLang()), {
+      onText: t => { res.raw = t; const now = performance.now(); if (now - last > 120) { last = now; repaint(); } },
+    });
+    res.raw = out.text;
+    res.parsed = aiParse(out.text);
+    res.meta = { model: out.model, secs: out.secs, tps: out.tps };
+    res.unknown = res.parsed ? aiUnknownNumbers(res.parsed, facts) : [];
+    res.state = 'done';
+    // test log
+    const log = aiReadLog();
+    res.logId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    log.push({
+      id: res.logId, time: new Date().toISOString(), model: out.model, od: facts.market.OD, pos: facts.market.POS,
+      metric: facts.series.metric, departure_time: facts.series.departure_time, dcp: r.dcp,
+      influence_pct: facts.total_influence_vs_system_pct, script_verdict: r.worst.text, series_quality: r.assess.label,
+      ai_recommendation: res.parsed?.recommendation ?? '(unreadable)', ai_confidence: res.parsed?.confidence ?? '',
+      ai_summary: res.parsed?.summary ?? out.text.slice(0, 300), unknown_numbers: (res.unknown || []).join(' '),
+      seconds: r1(out.secs), tokens_per_s: r1(out.tps), rating: '', facts_json: JSON.stringify(facts),
+    });
+    aiWriteLog(log);
+    res.logIdx = log.length - 1;
+  } catch (e) {
+    res.state = 'error';
+    res.error = e?.message || String(e);
+  } finally {
+    ai.listeners.delete(onAi);
+  }
+  repaint();
+}
+
+// ─── ✨ Ask AI: a conversation about this market's data (local model + script tools) ─────────────
+// The model never computes: it picks a lookup (tool) coded here, the script runs it, and the model writes the answer
+// from the overview + lookup results. Series in answers ([Lambda 08:00 DCP 5]) and weeks (W14) become links.
+const ASK_TOOLS = ['priorities', 'series', 'week', 'by_departure_time', 'by_dcp', 'holidays', 'quality', 'deviations', 'clusters', 'demand_profile'];
+const ASK_PLAN_SCHEMA = {
+  type: 'object',
+  properties: {
+    tool: { type: 'string', enum: [...ASK_TOOLS, 'answer'] },
+    args: {
+      type: 'object',
+      properties: {
+        metric: { type: 'string', enum: ['lambda', 'alpha', 'both'] },
+        departure_time: { type: 'string' },
+        dcp: { type: 'integer' },
+        week: { type: 'integer' },
+        n: { type: 'integer' },
+        from: { type: 'string' },
+        to: { type: 'string' },
+      },
+    },
+  },
+  required: ['tool', 'args'],
+};
+const ASK_MAX_LOOKUPS = 3;
+// (lookups: see askTool — priorities, series, week, by_departure_time, by_dcp, holidays, quality, deviations, clusters, demand_profile)
+const askChat = [];            // turns of this modal session: { q, steps[], answer, state, ... }
+let askBusy = false;
+let askRender = null;          // repaint function of the Ask tab (null until built)
+
+const askTypes = () => (hasBothTypes ? ['lambda', 'alpha'] : [curType()]);
+const askMetricName = t => (t === 'alpha' ? 'Alpha' : t === 'lambda' ? 'Lambda' : 'Series');
+const askLabel = (t, dep, dcp) => `[${askMetricName(t)} ${depLabel(dep)} DCP ${dcp}]`;
+const askNorm = s => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function askDep(s) {
+  if (s == null || s === '') return null;
+  const n = askNorm(s);
+  return allDeps.find(d => askNorm(d) === n || askNorm(depLabel(d)) === n) ??
+         allDeps.find(d => n && (askNorm(d).startsWith(n) || n.startsWith(askNorm(d)))) ?? null;
+}
+const askTypeArg = s => {
+  const v = String(s || '').toLowerCase();
+  if (!hasBothTypes) return askTypes();
+  return v.startsWith('alpha') ? ['alpha'] : v.startsWith('lambda') ? ['lambda'] : askTypes();
+};
+const askVerdictKey = v => Object.keys(VERDICT).find(k => VERDICT[k] === v) || 'na';
+const askPct = v => (v == null || !Number.isFinite(v) ? null : `${v > 0 ? '+' : ''}${r1(v * 100)}%`);
+const askFit = (s, max) => (s.length <= max ? s : `${s.slice(0, max)}…(cut)`);
+
+// Every influenced series (both metrics), with its weeks, a priority score and the script's suggested action
+function askRows() {
+  const out = [];
+  askTypes().forEach(type => {
+    let rows = [];
+    try { rows = triageRows(type); } catch (e) { rows = []; }
+    rows.forEach(r => {
+      const weeks = triageWeeks(type, r);
+      const vk = askVerdictKey(r.worst);
+      const after = weeks.filter(w => w.band_influenced === 'outside');
+      const newly = weeks.filter(w => w.band_influenced === 'outside' && w.band_system === 'inside');
+      const back = weeks.filter(w => w.band_influenced === 'inside' && w.band_system === 'outside');
+      const VW = { out: 4, both: 2.5, back: 0.5, in: 0.5, na: 1 };
+      let score = VW[vk] + Math.min(r.maxShift || 0, 5) * 0.8 + Math.min(Math.abs(r.infPct) * 100, 40) / 8 + newly.length * 0.5;
+      if (r.assess.level === 'bad') score = 1 + Math.min(Math.abs(r.infPct) * 100, 40) / 10;
+      else if (r.indicative) score *= 0.7;
+      const wl = list => list.slice(0, 3).map(w => `W${w.iso_week}`).join(', ');
+      const hol = list => [...new Set(list.slice(0, 3).flatMap(w => w.holidays || []))].join(', ');
+      const prob = (vk === 'out' ? newly : vk === 'both' ? after : vk === 'back' ? back : [])
+        .slice().sort((a, b) => Math.abs(b.shift) - Math.abs(a.shift));
+      const h = hol(prob);
+      let action;
+      if (r.assess.level === 'bad') action = 'Check the data first: the history is unreliable, so the band cannot judge this influence.';
+      else if (vk === 'out') action = `Reduce or remove the influence on ${wl(prob) || 'the flagged weeks'}: it moves them outside the normal band${h ? ` (check whether ${h} justifies it)` : ''}.`;
+      else if (vk === 'both') action = `Check ${wl(prob) || 'the flagged weeks'}: system and influence are both outside the band; keep only if a known event justifies it${h ? ` (${h})` : ''}.`;
+      else if (vk === 'back') action = `Keep: the influence brings ${wl(prob) || 'weeks'} back into the normal band.`;
+      else if (vk === 'in') action = Math.abs(r.infPct) >= 0.15 ? `Keep, but check the size (${askPct(r.infPct)}): every week stays inside the band.` : 'Keep: every week stays inside the band.';
+      else action = 'Not assessed: no seasonal band for this series.';
+      out.push({
+        type, r, weeks, vk, score: r1(score), action, label: askLabel(type, r.dep, r.dcp),
+        nAfter: after.length, nBefore: weeks.filter(w => w.band_system === 'outside').length, nNew: newly.length,
+      });
+    });
+  });
+  return out.sort((a, b) => b.score - a.score);
+}
+const askTopWeeks = (x, n = 3) => x.weeks.slice(0, n).map(w =>
+  `W${w.iso_week}${w.dates ? ` (${w.dates})` : ''}: influence ${w.influence_pct == null ? 'n/a' : `${w.influence_pct > 0 ? '+' : ''}${w.influence_pct}%`}, ` +
+  `z ${w.z_system}→${w.z_influenced} (${w.band_influenced})${w.holidays?.length ? `, ${w.holidays.join(' / ')}` : ''}`).join('; ');
+const askRowBrief = (x, i) => ({
+  rank: i + 1, series: x.label, priority: x.score, influence_vs_system: askPct(x.r.infPct), verdict: x.r.worst.text,
+  weeks_outside_after: x.nAfter, weeks_outside_before: x.nBefore, quality: x.r.assess.label,
+  main_weeks: askTopWeeks(x), suggested_action: x.action,
+});
+
+// ISO week → dates and holidays over the forecast horizon (union of all series)
+function askWeekCal() {
+  const cal = new Map();
+  askTypes().forEach(type => {
+    const st = storeFor(type);
+    Object.values(st).forEach(d => (d?.influenced_forecast?.dates || []).forEach(t => {
+      const ds = String(t).slice(0, 10);
+      const { week } = isoWeekYear(ds);
+      const g = cal.get(week);
+      if (!g) cal.set(week, { from: ds, to: ds });
+      else { if (ds < g.from) g.from = ds; if (ds > g.to) g.to = ds; }
+    }));
+  });
+  cal.forEach(g => {
+    const names = new Set();
+    for (let y = +g.from.slice(0, 4); y <= +g.to.slice(0, 4); y++) {
+      try { holidaysInYear(y).forEach(h => h.days.forEach(x => { if (x.date >= g.from && x.date <= g.to) names.add(x.name); })); }
+      catch (e) { /* no calendar */ }
+    }
+    g.holidays = [...names];
+  });
+  return cal;
+}
+
+// Always sent: who/what/where + counts + the 5 highest priorities
+function askOverview(rows) {
+  const counts = {};
+  askTypes().forEach(t => {
+    const c = { influenced_series: 0 };
+    rows.filter(x => x.type === t).forEach(x => { c.influenced_series++; c[x.r.worst.text] = (c[x.r.worst.text] || 0) + 1; });
+    counts[askMetricName(t)] = c;
+  });
+  const dates = [];
+  askTypes().forEach(t => Object.values(storeFor(t)).forEach(d => {
+    const a = d?.influenced_forecast?.dates;
+    if (a?.length) { dates.push(String(a[0]).slice(0, 10), String(a[a.length - 1]).slice(0, 10)); }
+  }));
+  dates.sort();
+  return {
+    market: { OD: meta?.od || null, POS: meta?.filters?.POS || null, compartment: meta?.compartment || null },
+    metrics: askTypes().map(askMetricName),
+    departure_times: allDeps.map(depLabel), dcps: allDcps,
+    forecast_dates: dates.length ? `${dates[0]} to ${dates[dates.length - 1]}` : null,
+    influenced_series_by_verdict: counts,
+    top_priorities: rows.slice(0, 5).map((x, i) => ({
+      rank: i + 1, series: x.label, priority: x.score, influence_vs_system: askPct(x.r.infPct),
+      verdict: x.r.worst.text, suggested_action: x.action })),
+  };
+}
+
+// ── Lookups over the Week Clusters and DCP Demand Profile calculations ──
+const askSig = v => (v == null || !Number.isFinite(v) ? null : Number(v.toPrecision(3)));
+const askPctV = v => (v == null || !Number.isFinite(v) ? null : r1(v * 100));
+// Week clusters on calendar weeks with the BIC-chosen number of groups (same maths as the Week Clusters tab)
+function askClusterData() {
+  const prev = wcState.week;
+  wcState.week = 'cal';
+  try {
+    const data = wcPoints();
+    if (data.pts.length < 20) return null;
+    wcAllK(data);
+    const bic = data.bic || [];
+    const k = bic.length ? bic.reduce((a, b) => (b[1] < a[1] ? b : a))[0] : Math.max(2, Math.min(wcState.k, WCLU_MAX_K));
+    const fit = wcFit(data, k);
+    return { data, k, fit };
+  } finally { wcState.week = prev; }
+}
+function askClusters(args, types) {
+  const cd = askClusterData();
+  if (!cd) return { label: 'Checked the week clusters', result: { note: 'Not enough observed weeks to cluster.' } };
+  const { data, k, fit } = cd;
+  const isoOf = wk => isoWeekYear(new Date(wk).toISOString().slice(0, 10)).week;
+  const dep = askDep(args.departure_time), dcp = args.dcp != null ? String(args.dcp) : null, week = args.week != null ? +args.week : null;
+  const keep = s => (!dep || s.dep === dep) && (!dcp || s.dcp === dcp);
+  // groups: median Lambda / Alpha % vs trend in history
+  const med = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
+  const G = Array.from({ length: k }, () => ({ L: [], A: [], n: 0 }));
+  const histShare = new Map();                       // `${s}|${iso}` → Map(group → count)
+  data.pts.forEach((p, i) => {
+    const g = fit.lab[i];
+    G[g].L.push(p.L); G[g].A.push(p.A); G[g].n++;
+    const key = `${p.s}|${isoOf(p.wk)}`;
+    if (!histShare.has(key)) histShare.set(key, new Map());
+    const m = histShare.get(key); m.set(g, (m.get(g) || 0) + 1);
+  });
+  const groups = G.map((g, c) => ({ group: `G${c + 1}`, history_weeks: g.n,
+    lambda_vs_trend_pct: askPctV(med(g.L)), ...(data.useAlpha ? { alpha_vs_trend_pct: askPctV(med(g.A)) } : {}) }));
+  const fs = wcFcPoints(data, 'system'), fi = wcFcPoints(data, 'influenced');
+  const ls = wcClassify(data, fit, fs.pts), li = wcClassify(data, fit, fi.pts);
+  const Us = wcMembership(data, fit, fs.pts), Ui = wcMembership(data, fit, fi.pts);
+  const sysAt = new Map(fs.pts.map((p, i) => [`${p.s}|${p.wk}`, i]));
+  const moved = [], unusual = [];
+  let nCells = 0;
+  fi.pts.forEach((p, i) => {
+    const s = data.series[p.s];
+    const iso = isoOf(p.wk);
+    if (!keep(s) || (week && iso !== week)) return;
+    nCells++;
+    const j = sysAt.get(`${p.s}|${p.wk}`);
+    const base = { series: askLabel(data.useAlpha ? 'lambda' : askTypes()[0], s.dep, s.dcp), iso_week: iso,
+      week_of: new Date(p.wk).toISOString().slice(0, 10) };
+    if (j != null) {
+      let sh = 0;
+      for (let c = 0; c < k; c++) sh = Math.max(sh, Math.abs(Ui[i * k + c] - Us[j * k + c]));
+      if (p.inf && sh >= FUZZY_SHIFT_MIN) moved.push({ ...base, group_system: `G${ls[j] + 1}`, group_influenced: `G${li[i] + 1}`,
+        membership_shift_pct: Math.round(sh * 100),
+        lambda_vs_trend_pct: `${askPctV(fs.pts[j].L)} → ${askPctV(p.L)}`,
+        ...(data.useAlpha ? { alpha_vs_trend_pct: `${askPctV(fs.pts[j].A)} → ${askPctV(p.A)}` } : {}), _o: sh });
+    }
+    const hs = histShare.get(`${p.s}|${iso}`);
+    const tot = hs ? [...hs.values()].reduce((a, b) => a + b, 0) : 0;
+    if (tot >= 3) {
+      const share = (hs.get(li[i]) || 0) / tot;
+      if (share < 0.2) {
+        const usual = [...hs.entries()].sort((a, b) => b[1] - a[1])[0];
+        unusual.push({ ...base, forecast_group: `G${li[i] + 1}${p.inf ? ' (influenced)' : ''}`,
+          usual_group_this_week: `G${usual[0] + 1} (${usual[1]} of ${tot} years)`,
+          forecast_group_in_history: `${hs.get(li[i]) || 0} of ${tot} years`,
+          lambda_vs_trend_pct: askPctV(p.L), ...(data.useAlpha ? { alpha_vs_trend_pct: askPctV(p.A) } : {}), _o: 1 - share + (p.inf ? 0.5 : 0) });
+      }
+    }
+  });
+  const top = (a, n) => a.sort((x, y) => y._o - x._o).slice(0, n).map(({ _o, ...x }) => x);
+  return {
+    label: `Checked the week clusters (Lambda${data.useAlpha ? ' + Alpha' : ''} vs trend, ${k} groups)${dep ? ` at ${depLabel(dep)}` : ''}${week ? ` in W${week}` : ''}`,
+    result: {
+      method: `Each week = ${data.useAlpha ? 'Lambda and Alpha' : 'Lambda'} % above/below trend; history grouped into ${k} groups (BIC).`,
+      groups, forecast_weeks_checked: nCells,
+      influence_shifts_group: { note: `the influence moves a group membership by >= ${FUZZY_SHIFT_MIN * 100} points (outlined on the Week Clusters heatmap)`,
+        count: moved.length, top: top(moved, 8) },
+      forecast_unusual_for_that_week: { note: 'forecast group seen in < 20% of past years for the same series and ISO week',
+        count: unusual.length, top: top(unusual, 8) },
+    },
+  };
+}
+// Forecast weeks vs the historical band of the same ISO week (all series, influenced or not)
+function askDeviations(args, types) {
+  const dep = askDep(args.departure_time), dcp = args.dcp != null ? +args.dcp : null, week = args.week != null ? +args.week : null;
+  const cal = askWeekCal();
+  const list = [];
+  let nSys = 0, nInf = 0, nNew = 0, nBack = 0, nWeeks = 0;
+  types.forEach(type => allDeps.forEach(dp => allDcps.forEach(p => {
+    if ((dep && dp !== dep) || (dcp != null && p !== dcp)) return;
+    const d = storeFor(type)[`dcp${p}_${dp}`];
+    if (!d || d.error || assessFor(type, p, dp).level === 'bad') return;
+    const root = d.relative_weekly_seasonality || d.weekly_seasonality;
+    const mean = wkMap(root?.historical, 'mean'), sd = wkMap(root?.historical, 'std');
+    const fc = wkMap(root?.forecast_derived, 'mean'), inf = wkMap(root?.influenced_derived, 'mean');
+    let trS = null, trI = null;
+    Object.keys(fc).forEach(w => {
+      if (week && +w !== week) return;
+      const m = mean[w], s = sd[w], sv = fc[w], iv = inf[w] ?? sv;
+      if (m == null || !(s > 0) || sv == null) return;
+      const zs = (sv - m) / s, zi = (iv - m) / s;
+      const os = Math.abs(zs) > TRIAGE_K, oi = Math.abs(zi) > TRIAGE_K;
+      nWeeks++; if (os) nSys++; if (oi) nInf++; if (oi && !os) nNew++; if (os && !oi) nBack++;
+      if (!os && !oi) return;
+      const g = cal.get(+w);
+      if (!trS) { trS = wcFcSeries(type, p, dp, 'system'); trI = wcFcSeries(type, p, dp, 'influenced'); }
+      const mon = g ? Date.parse(mondayOf(g.from) + 'T00:00:00Z') : null;
+      const ts = mon != null ? trS.get(mon) : null, ti = mon != null ? trI.get(mon) : null;
+      list.push({ series: askLabel(type, dp, p), iso_week: +w, dates: g ? `${g.from} to ${g.to}` : null,
+        z_system: r2(zs), z_influenced: r2(zi),
+        status: oi && !os ? 'influence moves outside' : os && !oi ? 'influence brings back inside' : 'outside before and after',
+        vs_trend_pct: ts ? `${askPctV(ts.v)} → ${askPctV(ti?.v ?? ts.v)}` : null,
+        holidays: g?.holidays || [], _o: Math.max(Math.abs(zi), Math.abs(zs)) + (oi && !os ? 2 : 0) });
+    });
+  })));
+  list.sort((a, b) => b._o - a._o);
+  return {
+    label: `Checked forecast deviations vs the historical normal${types.length > 1 ? '' : ` (${askMetricName(types[0])})`}${dep ? ` at ${depLabel(dep)}` : ''}${week ? ` in W${week}` : ''}`,
+    result: {
+      method: `z = (forecast week − historical mean of that ISO week) ÷ σ, trend removed; outside = |z| > ${TRIAGE_K}. vs_trend_pct = % above trend, system → influenced.`,
+      forecast_weeks_checked: nWeeks, outside_system: nSys, outside_influenced: nInf,
+      moved_outside_by_influence: nNew, brought_back_by_influence: nBack,
+      top: list.slice(0, 10).map(({ _o, ...x }) => x),
+    },
+  };
+}
+// DCP Demand Profile: one departure week (or date range) by DCP, or a scan of every forecast week
+const askCurveMemo = new Map();
+const askCurveIdx = (type, dep) => {
+  const k = `${type}|${dep}`;
+  if (!askCurveMemo.has(k)) askCurveMemo.set(k, buildCurveIndex(storeFor(type), dep, allDcps));
+  return askCurveMemo.get(k);
+};
+function askProfile(args, types) {
+  const dep = askDep(args.departure_time);
+  const week = args.week != null ? +args.week : null;
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(args.from || '') ? args.from : null;
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(args.to || '') ? args.to : from;
+  const rowOut = (type, dp, r) => {
+    r.assess = assessFor(type, r.dcp, dp);
+    const f = curveFlag(r);
+    return { dcp: r.dcp, system: askSig(r.sys), influenced: askSig(r.inf), history_median: askSig(r.histMedian),
+      history_range: r.histMin == null ? null : `${askSig(r.histMin)} to ${askSig(r.histMax)}`, last_year: askSig(r.lastYear),
+      years: r.nYears, flag: f.text, _cls: f.cls };
+  };
+  if ((week || from) && dep) {
+    const res = {};
+    types.forEach(type => {
+      const idx = askCurveIdx(type, dep);
+      let rows;
+      if (week) {
+        const fw = idx.weeks.find(w => w.week === week);
+        if (!fw) { res[askMetricName(type)] = { note: `W${week} is not in the forecast` }; return; }
+        rows = allDcps.map(p => rowOut(type, dep, curveRow(idx, p, fw)));
+        res[askMetricName(type)] = { dates: `${fw.minDate} to ${fw.maxDate}`, by_dcp: rows.map(({ _cls, ...x }) => x) };
+      } else {
+        rows = allDcps.map(p => rowOut(type, dep, curveRowRange(idx, p, { from, to })));
+        res[askMetricName(type)] = { dates: `${from} to ${to}`, by_dcp: rows.map(({ _cls, ...x }) => x) };
+      }
+    });
+    return { label: `Read the DCP demand profile of ${depLabel(dep)} for ${week ? `W${week}` : `${from} to ${to}`}`,
+      result: { method: 'mean per DCP over the departure dates vs the same week in past years (range = min to max of those years)', ...res } };
+  }
+  // scan: every forecast week × DCP of the departure time(s)
+  const counts = {}, flagged = [];
+  types.forEach(type => (dep ? [dep] : allDeps).forEach(dp => {
+    const idx = askCurveIdx(type, dp);
+    idx.weeks.forEach(fw => {
+      if (week && fw.week !== week) return;
+      allDcps.forEach(p => {
+        const o = rowOut(type, dp, curveRow(idx, p, fw));
+        if (o.influenced == null) return;
+        counts[o.flag] = (counts[o.flag] || 0) + 1;
+        if (o._cls !== 'high' && o._cls !== 'warn') return;
+        const r = curveRow(idx, p, fw);
+        const width = Math.max(1e-9, (r.histMax - r.histMin) || Math.abs(r.histMedian) || 1);
+        const dist = r.inf > r.histMax ? (r.inf - r.histMax) / width : (r.histMin - r.inf) / width;
+        const { _cls, dcp, ...x } = o;
+        flagged.push({ series: askLabel(type, dp, p), iso_week: fw.week, dates: `${fw.minDate} to ${fw.maxDate}`, ...x,
+          _o: dist + (_cls === 'high' ? 1 : 0) });
+      });
+    });
+  }));
+  flagged.sort((a, b) => b._o - a._o);
+  return { label: `Scanned the DCP demand profiles${dep ? ` of ${depLabel(dep)}` : ''}${week ? ` in W${week}` : ''} for values outside the historical range`,
+    result: { method: 'each forecast week × DCP: influenced vs the min to max of the same ISO week in past years',
+      cells_by_flag: counts, top_outside_range: flagged.slice(0, 10).map(({ _o, ...x }) => x) } };
+}
+
+// The lookups the model can ask for. Each returns { label, result } (result = JSON-able facts)
+function askTool(name, args, rows) {
+  args = args || {};
+  const types = askTypeArg(args.metric);
+  const dep = askDep(args.departure_time);
+  const sel = rows.filter(x => types.includes(x.type) && (!dep || x.r.dep === dep));
+  const metricTxt = types.length > 1 ? '' : ` ${askMetricName(types[0])}`;
+  switch (name) {
+    case 'priorities': {
+      const n = Math.max(1, Math.min(12, +args.n || 8));
+      return { label: `Ranked the influenced${metricTxt} series${dep ? ` at ${depLabel(dep)}` : ''} by priority (top ${n})`,
+        result: { total_influenced: sel.length, ranked: sel.slice(0, n).map(askRowBrief) } };
+    }
+    case 'series': {
+      const dcp = +args.dcp;
+      const t = types.length === 1 ? types[0] : (rows.find(x => x.r.dcp === dcp && (!dep || x.r.dep === dep))?.type || types[0]);
+      const x = rows.find(y => y.type === t && y.r.dcp === dcp && (!dep || y.r.dep === dep));
+      if (!x) {
+        const d = dep || allDeps[0];
+        const ok = Number.isFinite(dcp) && storeFor(t)[`dcp${dcp}_${d}`];
+        return { label: `Looked for ${askLabel(t, d, args.dcp ?? '?')}`,
+          result: { series: askLabel(t, d, args.dcp ?? '?'), found: !!ok,
+            note: ok ? `No influence on this series (|influence| below ${(TRIAGE_MIN_INFLUENCE * 100).toFixed(1)}%).` : 'This series does not exist in the data.' } };
+      }
+      const { series: sd, ...f } = triageFacts(x.type, x.r);
+      return { label: `Looked at ${x.label} in detail`,
+        result: { series: x.label, metric: sd.metric, priority: x.score, suggested_action: x.action, ...f } };
+    }
+    case 'week': {
+      const w = Math.round(+args.week);
+      const cal = askWeekCal().get(w);
+      const hits = [];
+      sel.forEach(x => {
+        const e = x.weeks.find(y => y.iso_week === w);
+        if (e) hits.push({ series: x.label, influence_pct: e.influence_pct, z_system: e.z_system, z_influenced: e.z_influenced,
+          shift: e.shift, band_after: e.band_influenced, band_before: e.band_system });
+      });
+      hits.sort((a, b) => Math.abs(b.shift) - Math.abs(a.shift));
+      return { label: `Looked at W${w} across all${metricTxt} series`,
+        result: { iso_week: w, dates: cal ? `${cal.from} to ${cal.to}` : null, holidays: cal?.holidays || [],
+          influenced_series_with_this_week: hits.length,
+          outside_band_after_influence: hits.filter(h => h.band_after === 'outside').length,
+          outside_band_before_influence: hits.filter(h => h.band_before === 'outside').length,
+          most_changed: hits.slice(0, 8) } };
+    }
+    case 'by_departure_time':
+    case 'by_dcp': {
+      const byDep = name === 'by_departure_time';
+      const groups = new Map();
+      sel.forEach(x => {
+        const k = `${x.type}|${byDep ? x.r.dep : x.r.dcp}`;
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(x);
+      });
+      const res = [...groups.entries()].map(([k, xs]) => {
+        const [t, g] = k.split('|');
+        const top = xs[0];
+        return {
+          metric: askMetricName(t), [byDep ? 'departure_time' : 'dcp']: byDep ? depLabel(g) : +g,
+          influenced_series: xs.length, avg_influence: askPct(xs.reduce((s, x) => s + x.r.infPct, 0) / xs.length),
+          series_moving_weeks_outside: xs.filter(x => x.vk === 'out').length,
+          weeks_outside_after_influence: xs.reduce((s, x) => s + x.nAfter, 0),
+          weeks_outside_before_influence: xs.reduce((s, x) => s + x.nBefore, 0),
+          highest_priority: `${top.label} (priority ${top.score})`, _p: xs.reduce((s, x) => s + x.score, 0),
+        };
+      }).sort((a, b) => b._p - a._p);
+      res.forEach(o => { o.total_priority = r1(o._p); delete o._p; });
+      return { label: `Compared${metricTxt} ${byDep ? 'departure times' : 'DCPs'}`, result: { groups: res.slice(0, 14) } };
+    }
+    case 'holidays': {
+      const cal = askWeekCal();
+      const res = [...cal.entries()].filter(([, g]) => g.holidays.length).sort((a, b) => a[1].from.localeCompare(b[1].from)).map(([w, g]) => {
+        const hits = sel.map(x => x.weeks.find(y => y.iso_week === w)).filter(Boolean);
+        const inf = hits.map(h => h.influence_pct).filter(v => v != null);
+        return { iso_week: w, dates: `${g.from} to ${g.to}`, holidays: g.holidays, influenced_series: hits.length,
+          avg_influence_pct: inf.length ? r1(inf.reduce((s, v) => s + v, 0) / inf.length) : null,
+          outside_band_after_influence: hits.filter(h => h.band_influenced === 'outside').length,
+          outside_band_before_influence: hits.filter(h => h.band_system === 'outside').length };
+      });
+      return { label: 'Checked the holiday weeks in the forecast', result: { holiday_weeks: res.slice(0, 14) } };
+    }
+    case 'quality': {
+      const res = {};
+      types.forEach(t => {
+        const c = {}; const bad = [];
+        allDeps.forEach(d => allDcps.forEach(p => {
+          if (!storeFor(t)[`dcp${p}_${d}`]) return;
+          const a = assessFor(t, p, d);
+          c[a.label] = (c[a.label] || 0) + 1;
+          if (a.level === 'bad' && bad.length < 8) bad.push({ series: askLabel(t, d, p),
+            why: String((a.reasons || []).find(z => z.sev === 'bad')?.text || '').replace(/<[^>]+>/g, '').slice(0, 140) });
+        }));
+        res[askMetricName(t)] = { series_by_quality: c, unreliable_examples: bad };
+      });
+      return { label: 'Checked how reliable the series are', result: res };
+    }
+    case 'deviations': return askDeviations(args, types);
+    case 'clusters': return askClusters(args, types);
+    case 'demand_profile': return askProfile(args, types);
+    default:
+      return null;
+  }
+}
+
+// When the model's pick is unreadable: a keyword guess
+function askGuess(q) {
+  const s = String(q).toLowerCase();
+  const wk = s.match(/\b(?:w|wk|week|semana|sem)\s*(\d{1,2})\b/);
+  const dcp = s.match(/\bdcp\s*(\d{1,2})\b/);
+  const metric = /alpha/.test(s) ? 'alpha' : /lambda/.test(s) ? 'lambda' : 'both';
+  if (dcp) {
+    const depM = allDeps.find(d => d !== 'ALL' && s.includes(String(depLabel(d)).toLowerCase()));
+    if (depM) return { tool: 'series', args: { metric, departure_time: depLabel(depM), dcp: +dcp[1] } };
+  }
+  if (wk) return { tool: 'week', args: { week: +wk[1], metric } };
+  if (/cluster|group|grupo/.test(s)) return { tool: 'clusters', args: wk ? { week: +wk[1] } : {} };
+  if (/profile|perfil|curve|curva|booking/.test(s)) return { tool: 'demand_profile', args: wk ? { metric, week: +wk[1] } : { metric } };
+  if (/unusual|abnormal|normal|deviat|desvio|trend|tend[eê]ncia|history|hist[oó]ric/.test(s)) return { tool: 'deviations', args: wk ? { metric, week: +wk[1] } : { metric } };
+  if (/holiday|feriado|easter|p[aá]scoa|natal|christmas|carnival|carnaval|event/.test(s)) return { tool: 'holidays', args: {} };
+  if (/departure time|hor[aá]rio|hora|time of day/.test(s)) return { tool: 'by_departure_time', args: { metric } };
+  if (/\bdcps?\b/.test(s)) return { tool: 'by_dcp', args: { metric } };
+  if (/quality|reliab|trust|confi|qualidade/.test(s)) return { tool: 'quality', args: { metric } };
+  return { tool: 'priorities', args: { metric, n: 8 } };
+}
+
+const ASK_DEFS = [
+  '- Lambda = demand volume; Alpha = price sensitivity. Influence = the analyst\'s manual change to the system forecast; +% = raised.',
+  '- z = how far a week is from its usual seasonal level in past years, in standard deviations (trend removed). |z| <= 1.5 = inside the normal band; > 1.5 outside; > 3 far outside.',
+  '- z a→b = system forecast → after influence. Verdicts: "Influence moves outside band" (worst), "Both outside band", "Influence brings back into band" (good), "Within band".',
+  '- priority = script score (higher = act first). suggested_action = the script\'s rule-based action. quality: Reliable / Caution (indicative) / Unreliable.',
+].join('\n');
+function askPlanSystem(ov) {
+  return [
+    'You choose the data lookup that answers an airline Revenue Management analyst\'s question about ONE market.',
+    'Reply with JSON only: {"tool": "<name>", "args": {...}}. One lookup per reply.',
+    'Tools:',
+    '- priorities {metric?, departure_time?, n?}: influenced series ranked by priority, with problem weeks and a suggested action. For "what first", "where to act", "risks", "recommendations".',
+    '- series {metric, departure_time, dcp}: detail of one series (most changed weeks, holidays, quality, other metric).',
+    '- week {week, metric?}: one ISO week across all series.',
+    '- by_departure_time {metric?}: totals per departure time.',
+    '- by_dcp {metric?}: totals per DCP (booking window).',
+    '- holidays {}: holiday weeks in the forecast and how they are influenced.',
+    '- quality {metric?}: how reliable the series data is.',
+    '- deviations {metric?, departure_time?, dcp?, week?}: forecast weeks (influenced or not) outside the historical normal of that ISO week, trend removed. For "unusual", "abnormal", "vs history", "vs trend".',
+    '- clusters {departure_time?, dcp?, week?}: Week Clusters (Lambda + Alpha % vs trend grouped): where the influence changes a week\'s group, and forecast weeks in a group unusual for that week in past years.',
+    '- demand_profile {metric?, departure_time?, week?, from?, to?}: DCP Demand Profile. With departure_time + week (or from/to dates YYYY-MM-DD): values by DCP vs past years. Without: scan for DCPs outside the historical range.',
+    '- answer {}: the overview and the lookups already done answer the question.',
+    'metric = "lambda", "alpha" or "both". departure_time exactly as in the overview list. Never repeat a lookup already done.',
+    '',
+    'Overview:',
+    JSON.stringify(ov),
+  ].join('\n');
+}
+const ASK_PLAN_EXAMPLES = [
+  ['What should I fix first?', '{"tool":"priorities","args":{"metric":"both","n":8}}'],
+  ['What is going on in week 14 for alpha?', '{"tool":"week","args":{"week":14,"metric":"alpha"}}'],
+  ['Is anything unusual compared with history?', '{"tool":"deviations","args":{"metric":"both"}}'],
+];
+function askAnswerSystem(lang) {
+  return [
+    'You are the data assistant of an airline Revenue Management analyst at TAP Air Portugal, inside a forecast review tool for ONE market.',
+    'A script computed an overview and lookup results. Answer the question using ONLY them.',
+    '',
+    ASK_DEFS,
+    '',
+    'How to answer:',
+    '- Start with the answer in one sentence.',
+    '- For priorities or "what to do": a numbered list (max 5), highest priority first. Each item: the series in square brackets exactly as in the facts (e.g. [Lambda 08:00 DCP 5]), what is wrong with numbers copied from the facts, then the concrete action.',
+    '- Write weeks as W14. Copy numbers exactly; never compute new ones. Never invent events, competitors or causes; if the facts do not cover something, say what to check.',
+    '- Max about 180 words. Markdown allowed: **bold**, "- " bullets, numbered lists. No tables, no headings.',
+    lang === 'pt' ? '- Answer in European Portuguese (keep series names and W14 as written).' : '',
+  ].filter(Boolean).join('\n');
+}
+const askHistory = (upTo) => askChat.slice(0, upTo).filter(t => t.state === 'done' && t.answer).slice(-2)
+  .flatMap(t => [{ role: 'user', content: t.q }, { role: 'assistant', content: askFit(t.answer, 700) }]);
+
+async function askRun(q, { preset = null } = {}) {
+  if (askBusy || !String(q).trim()) return;
+  askBusy = true;
+  const idx = askChat.length;
+  const turn = { q: String(q).trim(), steps: [], answer: '', state: 'thinking', status: 'Thinking…', t0: performance.now() };
+  askChat.push(turn);
+  const paint = () => askRender?.();
+  paint();
+  let lastPaint = 0;
+  const softPaint = () => { const n = performance.now(); if (n - lastPaint > 120) { lastPaint = n; paint(); } };
+  const onAi = () => { if (turn.state === 'loading') { turn.status = `Loading the model… ${ai.text || ''}`; softPaint(); } };
+  ai.listeners.add(onAi);
+  try {
+    const base = aiBase();
+    if (!ai.engine || (ai.gpu && ai.modelId !== aiModelId(base, ai.gpu))) { turn.state = 'loading'; paint(); await aiLoadModel(base); }
+    turn.state = 'thinking'; turn.status = 'Reading the data…'; paint();
+    const rows = askRows();
+    const ov = askOverview(rows);
+    turn.overview = ov;
+    const done = new Set();
+    const HEAVY = { clusters: 'Computing the week clusters…', deviations: 'Checking every forecast week against history…', demand_profile: 'Reading the DCP demand profiles…' };
+    const runTool = async (tool, args) => {
+      const sig = `${tool}|${JSON.stringify(args || {})}`;
+      if (done.has(sig)) return false;
+      turn.status = HEAVY[tool] || 'Looking it up…'; paint();
+      await new Promise(r => setTimeout(r, 30));
+      const res = askTool(tool, args || {}, rows);
+      if (!res) return false;
+      done.add(sig);
+      turn.steps.push({ tool, args, ...res });
+      paint();
+      return true;
+    };
+    if (preset) { for (const [t, a] of preset) await runTool(t, a); }
+    else {
+      const sys = askPlanSystem(ov);
+      const hist = askHistory(idx);
+      for (let i = 0; i < ASK_MAX_LOOKUPS && !turn.stopped; i++) {
+        turn.status = i ? 'Deciding whether more data is needed…' : 'Choosing what to look up…'; paint();
+        const msgs = [{ role: 'system', content: sys }];
+        ASK_PLAN_EXAMPLES.forEach(([u, a]) => msgs.push({ role: 'user', content: u }, { role: 'assistant', content: a }));
+        msgs.push(...hist, { role: 'user', content: turn.q });
+        turn.steps.forEach(s => {
+          msgs.push({ role: 'assistant', content: JSON.stringify({ tool: s.tool, args: s.args || {} }) });
+          msgs.push({ role: 'user', content: `Result of ${s.tool}:\n${askFit(JSON.stringify(s.result), 1400)}\n\nNext lookup, or {"tool":"answer","args":{}} if this answers: ${turn.q}` });
+        });
+        let pick = null;
+        try {
+          const out = await aiChat(msgs, { schema: ASK_PLAN_SCHEMA, maxTokens: 90, temperature: 0 });
+          const s = String(out.text || '').replace(/```(?:json)?/gi, '');
+          const a = s.indexOf('{'), b = s.lastIndexOf('}');
+          if (a >= 0 && b > a) pick = JSON.parse(s.slice(a, b + 1));
+        } catch (e) { pick = null; }
+        if (!pick || (pick.tool !== 'answer' && !ASK_TOOLS.includes(pick.tool))) {
+          if (turn.steps.length) break;
+          pick = askGuess(turn.q);
+          turn.guessed = true;
+        }
+        if (pick.tool === 'answer') { if (turn.steps.length) break; pick = askGuess(turn.q); turn.guessed = true; }
+        if (!(await runTool(pick.tool, pick.args))) break;
+      }
+    }
+    if (turn.stopped) throw new Error('Stopped');
+    // Final answer, streamed as text
+    turn.state = 'writing'; turn.status = 'Writing…'; paint();
+    // characters of data that fit: context − answer (700) − instructions/history (~1100), ~2.8 characters per token; ≤ 12k for speed
+    const ctxChars = Math.min(12000, Math.max(4000, ((ai.ctx || 4096) - 700 - 1100) * 2.8));
+    let facts = `Overview:\n${JSON.stringify(ov)}`;
+    const budget = Math.max(800, Math.floor((ctxChars - facts.length) / Math.max(1, turn.steps.length)));
+    turn.steps.forEach(s => { facts += `\n\nLookup "${s.label}":\n${askFit(JSON.stringify(s.result), budget)}`; });
+    turn.factsText = facts;
+    const msgs = [{ role: 'system', content: askAnswerSystem(aiLang()) }, ...askHistory(idx),
+      { role: 'user', content: `${facts}\n\nQuestion: ${turn.q}` }];
+    const out = await aiChat(msgs, { json: false, maxTokens: 700, temperature: 0.3,
+      onText: t => { turn.answer = t; softPaint(); } });
+    turn.answer = out.text.trim();
+    if (turn.stopped) throw new Error('Stopped');
+    turn.meta = { model: out.model, secs: (performance.now() - turn.t0) / 1000, tps: out.tps };
+    turn.unknown = aiUnknownNumbers({ summary: turn.answer, reasons: [], check_next: [] }, { f: facts });
+    turn.state = 'done';
+    const log = aiReadLog();
+    turn.logId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    log.push({ id: turn.logId, time: new Date().toISOString(), model: out.model, od: ov.market.OD, pos: ov.market.POS,
+      metric: 'chat', question: turn.q, ai_recommendation: 'chat', ai_summary: turn.answer,
+      unknown_numbers: (turn.unknown || []).join(' '), seconds: r1(turn.meta.secs), tokens_per_s: r1(out.tps), rating: '',
+      script_verdict: turn.steps.map(s => s.tool).join(' + '), facts_json: askFit(facts, 20000) });
+    aiWriteLog(log);
+  } catch (e) {
+    turn.state = turn.stopped ? 'stopped' : 'error';
+    turn.error = e?.message || String(e);
+  } finally {
+    ai.listeners.delete(onAi);
+    askBusy = false;
+    paint();
+  }
+}
+function askStop() {
+  const t = askChat[askChat.length - 1];
+  if (!askBusy || !t) return;
+  t.stopped = true;
+  try { ai.engine?.interruptGenerate?.(); } catch (e) { /* nothing running */ }
+}
+
+// Small, safe markdown → HTML (escape first), with series and week links
+function askMd(text) {
+  const inline = s => {
+    let h = esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+    h = h.replace(/\[(Lambda|Alpha|Series)\s+([^\]]+?)\s+DCP\s*(\d+)\]/gi, (m, t, d, p) => {
+      const type = /alpha/i.test(t) ? 'alpha' : /lambda/i.test(t) ? 'lambda' : null;
+      const dep = askDep(d.replace(/&amp;/g, '&'));
+      if (!dep || !storeFor(hasBothTypes ? type : curType())[`dcp${p}_${dep}`]) return `<b>${t} ${d} DCP ${p}</b>`;
+      return `<a class="stl-ask-ref" data-type="${type || ''}" data-dep="${esc(dep)}" data-dcp="${p}" title="Open this series">${t} ${d} DCP ${p}</a>`;
+    });
+    h = h.replace(/(^|[^\w>-])(W|week |semana )(\d{1,2})\b/gi, (m, pre, w, n) =>
+      (+n >= 1 && +n <= 53) ? `${pre}<a class="stl-ask-wk" data-wk="${n}" title="Ask about this week">${w}${n}</a>` : m);
+    return h;
+  };
+  const lines = String(text || '').split(/\r?\n/);
+  let html = '', list = null;
+  const close = () => { if (list) { html += `</${list}>`; list = null; } };
+  lines.forEach(l => {
+    const ul = l.match(/^\s*[-*•]\s+(.*)$/), ol = l.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      const want = ul ? 'ul' : 'ol';
+      if (list !== want) { close(); html += `<${want}>`; list = want; }
+      html += `<li>${inline((ul || ol)[1])}</li>`;
+    } else if (!l.trim()) close();
+    else { close(); html += `<p>${inline(l.replace(/^#+\s*/, ''))}</p>`; }
+  });
+  close();
+  return html;
+}
+
+// Follow-up chips computed by the script from what the answer referenced
+function askFollowUps(turn) {
+  const out = [];
+  const refs = [...String(turn.answer).matchAll(/\[(Lambda|Alpha|Series)\s+([^\]]+?)\s+DCP\s*(\d+)\]/gi)];
+  if (refs[0]) out.push(`Explain ${refs[0][0]} in detail`);
+  const wk = String(turn.answer).match(/\bW(\d{1,2})\b/);
+  if (wk) out.push(`What is happening in W${wk[1]} across all series?`);
+  const used = new Set(turn.steps.map(s => s.tool));
+  if (!used.has('by_departure_time')) out.push('Which departure times need the most attention?');
+  else if (!used.has('holidays')) out.push('Are the holiday weeks influenced sensibly?');
+  if (!used.has('deviations')) out.push('Which forecast weeks are outside the historical normal?');
+  else if (!used.has('demand_profile')) out.push('Do the DCP demand profiles show values outside the historical range?');
+  if (!used.has('priorities')) out.push('What should I fix first?');
+  return out.slice(0, 3);
+}
+
+const ASK_SUGGEST = [
+  ['🚨', 'What needs my attention first, and what should I do?'],
+  ['🕒', 'Which departure times have the riskiest influences?'],
+  ['📅', 'Are the holiday weeks influenced sensibly?'],
+  ['🎯', 'Which influences push weeks outside the normal band?'],
+  ['🧪', 'Which series should I not trust?'],
+  ['📈', 'Which DCPs carry the biggest influences?'],
+  ['🧭', 'Which forecast weeks are outside the historical normal vs trend?'],
+  ['🔬', 'Do the week clusters show influences changing a week\'s pattern?'],
+  ['📊', 'Do the DCP demand profiles show values outside the historical range?'],
+];
+
+function renderAsk() {
+  const wrap = modalEl.querySelector('#ask-wrap');
+  if (!wrap) return;
+  if (wrap.dataset.built) { askRender?.(); return; }
+  wrap.dataset.built = '1';
+  wrap.appendChild(buildAiBar());
+  const box = mk('div', 'stl-ask');
+  const logEl = mk('div', 'stl-ask__log');
+  const form = mk('div', 'stl-ask__form');
+  const ta = mk('textarea', 'stl-ask__input');
+  ta.rows = 2;
+  ta.placeholder = 'Ask about this market… e.g. "Where should I act first?" (Enter to send, Shift+Enter for a new line)';
+  const send = mk('button', 'stl-ask__send', 'Send');
+  send.type = 'button';
+  const brief = mk('button', 'stl-ask__brief', '⚡ Brief me');
+  brief.type = 'button';
+  brief.title = 'Priorities + deviations vs history + holiday weeks in one go (fastest: no lookup decisions)';
+  const clear = mk('button', 'stl-ai-bar__link', 'Clear');
+  clear.type = 'button';
+  const btns = mk('div', 'stl-ask__formbtns');
+  btns.append(send, brief, clear);
+  form.append(ta, btns);
+  box.append(logEl, form);
+  wrap.appendChild(box);
+
+  const ask = (q, opts) => { if (!askBusy) askRun(q, opts); };
+  const doBrief = () => ask('Brief me: what needs attention first in this market, and what should I do?',
+    { preset: [['priorities', { metric: 'both', n: 8 }], ['deviations', { metric: 'both' }], ['holidays', {}]] });
+  send.addEventListener('click', () => {
+    if (askBusy) { askStop(); return; }
+    const q = ta.value; ta.value = ''; ask(q);
+  });
+  ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send.click(); } });
+  brief.addEventListener('click', doBrief);
+  clear.addEventListener('click', () => { if (!askBusy) { askChat.length = 0; paint(); } });
+  logEl.addEventListener('click', e => {
+    const ref = e.target.closest('.stl-ask-ref');
+    if (ref) { goToSeries(ref.dataset.type || null, +ref.dataset.dcp, ref.dataset.dep); return; }
+    const wk = e.target.closest('.stl-ask-wk');
+    if (wk) { ask(`What is happening in W${wk.dataset.wk} across all series?`); return; }
+    const chip = e.target.closest('[data-ask]');
+    if (chip) { if (chip.dataset.ask === '__brief') doBrief(); else ask(chip.dataset.ask); }
+  });
+
+  const chip = (text, q, cls = '') => { const b = mk('button', `stl-ask-chip ${cls}`, text); b.type = 'button'; b.dataset.ask = q; return b; };
+  function paintTurn(t, i) {
+    const u = mk('div', 'stl-ask-msg stl-ask-msg--user');
+    u.appendChild(mk('div', 'stl-ask-bubble', t.q));
+    const a = mk('div', 'stl-ask-msg stl-ask-msg--ai');
+    const bub = mk('div', 'stl-ask-bubble');
+    a.appendChild(mk('div', 'stl-ask-avatar', '✨'));
+    a.appendChild(bub);
+    if (t.steps.length) {
+      const st = mk('div', 'stl-ask-steps');
+      t.steps.forEach(s => {
+        const d = mk('details', 'stl-ask-step');
+        d.appendChild(mk('summary', null, `🔎 ${s.label}`));
+        d.appendChild(mk('pre', null, JSON.stringify(s.result, null, 2)));
+        st.appendChild(d);
+      });
+      if (t.guessed) st.appendChild(mk('div', 'stl-ask-step__note', 'lookup picked by keyword (the model\'s choice was unreadable)'));
+      bub.appendChild(st);
+    }
+    if (t.state !== 'done' && t.state !== 'error' && t.state !== 'stopped') {
+      const w = mk('div', 'stl-ask-wait');
+      w.append(mk('span', 'stl-ask-dots'), mk('span', null, t.status || ''));
+      if (!t.answer) bub.appendChild(w);
+    }
+    if (t.answer) {
+      const md = mk('div', 'stl-ask-md');
+      md.innerHTML = askMd(t.answer) + (t.state === 'writing' ? '<span class="stl-ask-caret"></span>' : '');
+      bub.appendChild(md);
+    }
+    if (t.state === 'error') bub.appendChild(mk('div', 'stl-ai-card__err', `AI error: ${t.error}`));
+    if (t.state === 'stopped') bub.appendChild(mk('div', 'stl-ask-step__note', 'Stopped.'));
+    if (t.state === 'done') {
+      if (t.unknown?.length) bub.appendChild(mk('div', 'stl-ai-card__warn', `⚠ Numbers not in the data (possible mistake): ${t.unknown.join(', ')}`));
+      const foot = mk('div', 'stl-ask-foot');
+      foot.appendChild(mk('span', 'stl-ai-card__meta', `${t.meta.model} · ${t.meta.secs.toFixed(1)} s${t.meta.tps ? ` · ${t.meta.tps.toFixed(1)} tok/s` : ''}`));
+      const rate = v => {
+        const log = aiReadLog(); const e = log.find(x => x.id === t.logId);
+        if (e) { e.rating = e.rating === v ? '' : v; aiWriteLog(log); t.rating = e.rating; }
+        paint();
+      };
+      [['good', '👍'], ['bad', '👎']].forEach(([v, s]) => {
+        const b = mk('button', `stl-ai-rate${t.rating === v ? ' stl-ai-rate--on' : ''}`, s);
+        b.type = 'button'; b.addEventListener('click', () => rate(v)); foot.appendChild(b);
+      });
+      const cp = mk('button', 'stl-ai-bar__link', 'Copy');
+      cp.type = 'button';
+      cp.addEventListener('click', async () => { cp.textContent = (await aiCopy(t.answer)) ? 'Copied ✓' : 'Copy failed'; });
+      const cpp = mk('button', 'stl-ai-bar__link', 'Copy prompt');
+      cpp.type = 'button';
+      cpp.title = 'Copy the instructions + data sent to the model (e.g. to compare with a company-approved AI)';
+      cpp.addEventListener('click', async () => {
+        cpp.textContent = (await aiCopy(`${askAnswerSystem(aiLang())}\n\n${t.factsText}\n\nQuestion: ${t.q}`)) ? 'Copied ✓' : 'Copy failed';
+      });
+      foot.append(cp, cpp);
+      bub.appendChild(foot);
+      if (i === askChat.length - 1) {
+        const f = mk('div', 'stl-ask-chips stl-ask-chips--follow');
+        askFollowUps(t).forEach(q => f.appendChild(chip(`↳ ${q}`, q)));
+        bub.appendChild(f);
+      }
+    }
+    return [u, a];
+  }
+  function paint() {
+    if (!logEl.isConnected) return;
+    const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 60;
+    logEl.innerHTML = '';
+    if (!askChat.length) {
+      const hero = mk('div', 'stl-ask-hero');
+      hero.appendChild(mk('div', 'stl-ask-hero__icon', '✨'));
+      hero.appendChild(mk('div', 'stl-ask-hero__title', 'Ask about this market\'s forecast'));
+      hero.appendChild(mk('div', 'stl-ask-hero__sub',
+        'The local AI looks things up in the loaded data (priorities, series, weeks, departure times, DCPs, holidays, quality, ' +
+        'deviations vs history and trend, week clusters, DCP demand profiles), ' +
+        'then answers with the places to act first and what to do. Click a series in an answer to open it; click a week to ask about it.'));
+      const chips = mk('div', 'stl-ask-chips');
+      chips.appendChild(chip('⚡ Brief me', '__brief', 'stl-ask-chip--main'));
+      ASK_SUGGEST.forEach(([ic, q]) => chips.appendChild(chip(`${ic} ${q}`, q)));
+      hero.appendChild(chips);
+      logEl.appendChild(hero);
+    } else {
+      askChat.forEach((t, i) => paintTurn(t, i).forEach(el => logEl.appendChild(el)));
+    }
+    send.textContent = askBusy ? '■ Stop' : 'Send';
+    send.classList.toggle('stl-ask__send--stop', askBusy);
+    brief.disabled = askBusy;
+    if (atBottom || askBusy) logEl.scrollTop = logEl.scrollHeight;
+  }
+  askRender = paint;
+  paint();
+}
+
 function renderTriage() {
   const wrap = modalEl.querySelector('#triage-wrap');
   wrap.innerHTML = '';
@@ -5209,14 +7368,15 @@ function renderTriage() {
     return;
   }
   const rows = triageRows(type);
+  wrap.appendChild(buildAiBar());
   wrap.appendChild(mk('div', 'stl-q-counts',
-    `${name}: ${rows.length} influenced series (|influence| ≥ ${(TRIAGE_MIN_INFLUENCE * 100).toFixed(1)}%). Click a row to open it.`));
+    `${name}: ${rows.length} influenced series (|influence| ≥ ${(TRIAGE_MIN_INFLUENCE * 100).toFixed(1)}%). Click a row to open it; ✨ Explain asks the local AI.`));
   if (!rows.length) return;
 
   const table = mk('table', 'curve-table stl-triage');
   const head = mk('tr');
   ['#', 'Departure time', 'DCP', 'Influence vs system', 'Max |z| influenced',
-   'Max shift by influence (σ)', 'Weeks', 'Series', 'Worst week verdict']
+   'Max shift by influence (σ)', 'Weeks', 'Series', 'Worst week verdict', 'AI']
     .forEach(h => head.appendChild(mk('th', null, h)));
   table.appendChild(head);
 
@@ -5236,8 +7396,39 @@ function renderTriage() {
       `${ind ? 'Indicative · ' : ''}${r.worst.text}${r.nWeeks && r.worst !== VERDICT.na ? ` (${r.nWorst} wk)` : ''}`));
     tr.appendChild(tf);
 
+    // ✨ Explain: opens a row below with the local AI's recommendation (kept while the modal is open)
+    const key = `${type}|${r.dep}|${r.dcp}`;
+    const tdAi = mk('td', 'stl-ai-td');
+    const bAi = mk('button', 'stl-ai-btn', aiResults.get(key)?.state === 'done' ? '✨ Answer' : '✨ Explain');
+    bAi.type = 'button';
+    bAi.title = 'Ask the local AI whether this influence looks reasonable';
+    tdAi.appendChild(bAi);
+    tr.appendChild(tdAi);
     tr.addEventListener('click', () => goToSeries(type, r.dcp, r.dep));
     table.appendChild(tr);
+
+    const trAi = mk('tr', 'stl-ai-row');
+    const tdPanel = mk('td');
+    tdPanel.colSpan = 10;
+    trAi.appendChild(tdPanel);
+    table.appendChild(trAi);
+    const show = on => {
+      trAi.style.display = on ? '' : 'none';
+      bAi.classList.toggle('stl-ai-btn--open', on);
+      on ? aiOpenRows.add(key) : aiOpenRows.delete(key);
+    };
+    aiHosts.set(key, tdPanel);
+    show(aiOpenRows.has(key));
+    if (aiOpenRows.has(key)) renderAiPanel(tdPanel, key, type, r);
+    bAi.addEventListener('click', e => {
+      e.stopPropagation();
+      const open = trAi.style.display === 'none';
+      show(open);
+      if (!open) return;
+      const st = aiResults.get(key)?.state;
+      if (st === 'done' || st === 'loading' || st === 'writing') renderAiPanel(tdPanel, key, type, r);
+      else aiExplain(key, type, r, tdPanel, false).then(() => { bAi.textContent = aiResults.get(key)?.state === 'done' ? '✨ Answer' : '✨ Explain'; });
+    });
   });
 
   const holder = mk('div');
@@ -5254,31 +7445,172 @@ function renderTriage() {
     // TAB 2: BOOKING CURVE
     // ═══════════════════════════════════════════════════════════════════════
 
-    function getCurveIndex() {
-      const k = `${hasBothTypes ? analysisType : 'single'}|${elDep.value}`;
-      if (!curveCache.has(k)) curveCache.set(k, buildCurveIndex(getStore(), elDep.value, allDcps));
+    function getCurveTypeIndex(type) {
+      const k = `${type || 'single'}|${elDep.value}`;
+      if (!curveCache.has(k)) curveCache.set(k, buildCurveIndex(storeFor(type), elDep.value, allDcps));
       return curveCache.get(k);
     }
-
-    function populateCurveWeeks() {
-      const idx = getCurveIndex();
-      const prev = elCurveWeek.value;
-      elCurveWeek.innerHTML = '';
-      idx.weeks.forEach(fw => {
-        const o = mk('option');
-        o.value = fw.key;
-        o.textContent = `${fw.influenced ? '★ ' : ''}${fw.year}-W${String(fw.week).padStart(2, '0')} · ${fw.minDate} → ${fw.maxDate}`;
-        elCurveWeek.appendChild(o);
+    // Calendar index: Lambda and Alpha merged (dates with data in either; week ★ if either is influenced)
+    function getCurveIndex() {
+      const k = `cal|${elDep.value}`;
+      if (curveCache.has(k)) return curveCache.get(k);
+      const parts = curveTypes.map(getCurveTypeIndex);
+      if (parts.length === 1) return parts[0];
+      const weeks = new Map();
+      const fcDays = new Set();
+      let minDate = null, maxDate = null;
+      parts.forEach(ix => {
+        ix.fcDays.forEach(d => fcDays.add(d));
+        if (ix.minDate && (!minDate || ix.minDate < minDate)) minDate = ix.minDate;
+        if (ix.maxDate && (!maxDate || ix.maxDate > maxDate)) maxDate = ix.maxDate;
+        ix.weeks.forEach(w => {
+          const m = weeks.get(w.key);
+          if (!m) weeks.set(w.key, { ...w });
+          else {
+            m.influenced = m.influenced || w.influenced;
+            if (w.minDate < m.minDate) m.minDate = w.minDate;
+            if (w.maxDate > m.maxDate) m.maxDate = w.maxDate;
+          }
+        });
       });
-      if (idx.weeks.some(w => w.key === prev)) {
-        elCurveWeek.value = prev;
-      } else {
-        const first = idx.weeks.find(w => w.influenced) || idx.weeks[0];
-        if (first) elCurveWeek.value = first.key;
-      }
+      const merged = { byDcp: parts[0].byDcp, fcDays, minDate, maxDate,
+        weeks: [...weeks.values()].sort((a, b) => (a.minDate < b.minDate ? -1 : a.minDate > b.minDate ? 1 : 0)) };
+      curveCache.set(k, merged);
+      return merged;
     }
 
-    function renderCurveTable(rows) {
+    // Keep the selection while it still has data for this departure time; else the first influenced forecast
+    // week (else the first forecast week), as the old week dropdown did.
+    function populateCurveRange() {
+      const idx = getCurveIndex();
+      const ok = curveSel && idx.minDate && curveSel.to >= idx.minDate && curveSel.from <= idx.maxDate;
+      if (!ok) {
+        const first = idx.weeks.find(w => w.influenced) || idx.weeks[0];
+        if (first) { const m = mondayOf(first.minDate); curveSel = { from: m, to: addDaysYmd(m, 6) }; }
+        else if (idx.maxDate) { const m = mondayOf(idx.maxDate); curveSel = { from: m, to: addDaysYmd(m, 6) }; }
+        else curveSel = null;
+      }
+      curvePicker.update();
+    }
+
+    // Date-range calendar: Monday-first month grid with ISO week numbers on the left.
+    function createRangePicker(host, onPick) {
+      const wrap = mk('div', 'stl-range');
+      const prev = mk('button', 'stl-range__step', '◀'), next = mk('button', 'stl-range__step', '▶');
+      const field = mk('button', 'stl-range__field');
+      prev.title = 'Previous period (same length)';
+      next.title = 'Next period (same length)';
+      field.title = 'Choose departure dates';
+      [prev, field, next].forEach(b => { b.type = 'button'; });
+      const cal = mk('div', 'stl-cal');
+      wrap.append(prev, field, next, cal);
+      host.appendChild(wrap);
+
+      let month = null;        // first day of the shown month 'YYYY-MM-01'
+      let pending = null;      // first click of a range
+      let hover = null;
+      const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+      const apply = sel => { curveSel = sel; pending = null; close(); update(); onPick(); };
+      const inData = (idx, ds) => idx.minDate && ds >= idx.minDate && ds <= idx.maxDate;
+
+      function draw() {
+        const idx = getCurveIndex();
+        cal.innerHTML = '';
+        const head = mk('div', 'stl-cal__head');
+        const pm = mk('button', null, '‹'), nm = mk('button', null, '›');
+        pm.type = nm.type = 'button';
+        pm.title = 'Previous month';
+        nm.title = 'Next month';
+        const y = +month.slice(0, 4), mo = +month.slice(5, 7) - 1;
+        pm.addEventListener('click', () => { month = ymdOf(Date.UTC(y, mo - 1, 1)); draw(); });
+        nm.addEventListener('click', () => { month = ymdOf(Date.UTC(y, mo + 1, 1)); draw(); });
+        head.append(pm, mk('span', null, `${MONTHS[mo]} ${y}`), nm);
+        cal.appendChild(head);
+
+        const grid = mk('div', 'stl-cal__grid');
+        ['Wk', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].forEach(t => grid.appendChild(mk('div', 'stl-cal__dow', t)));
+        const lo = pending ? (hover && hover < pending ? hover : pending) : curveSel?.from;
+        const hi = pending ? (hover && hover > pending ? hover : pending) : curveSel?.to;
+        const today = ymdOf(Date.now());
+        let wkStart = mondayOf(month);
+        const last = ymdOf(Date.UTC(y, mo + 1, 0));
+        while (wkStart <= last) {
+          const wkEnd = addDaysYmd(wkStart, 6);
+          const { year: wy, week: ww } = isoWeekYear(wkStart);
+          const fw = idx.weeks.find(w => w.key === `${wy}-${ww}`);
+          const wkHasData = idx.minDate && wkEnd >= idx.minDate && wkStart <= idx.maxDate;
+          const wk = mk('div', 'stl-cal__wk' + (fw?.influenced ? ' stl-cal__wk--star' : '') + (wkHasData ? '' : ' stl-cal__wk--off'),
+            `${fw?.influenced ? '★' : ''}W${String(ww).padStart(2, '0')}`);
+          wk.title = `${wy}-W${String(ww).padStart(2, '0')}: ${wkStart} → ${wkEnd}${fw?.influenced ? ' (influenced forecast)' : ''}`;
+          const ws = wkStart;
+          wk.addEventListener('click', () => apply({ from: ws, to: addDaysYmd(ws, 6) }));
+          grid.appendChild(wk);
+          for (let i = 0; i < 7; i++) {
+            const ds = addDaysYmd(wkStart, i);
+            const cls = ['stl-cal__day'];
+            if (+ds.slice(5, 7) - 1 !== mo) cls.push('stl-cal__day--out');
+            if (!inData(idx, ds)) cls.push('stl-cal__day--off');
+            if (idx.fcDays?.has(ds)) cls.push('stl-cal__day--fc');
+            if (ds === today) cls.push('stl-cal__day--today');
+            if (lo && hi && ds >= lo && ds <= hi) cls.push('stl-cal__day--in');
+            if (ds === lo || ds === hi) cls.push('stl-cal__day--edge');
+            const cell = mk('div', cls.join(' '), String(+ds.slice(8, 10)));
+            cell.title = `${ds} (${weekdayOf(ds)})${idx.fcDays?.has(ds) ? ' · forecast' : ''}`;
+            cell.addEventListener('click', () => {
+              if (!pending) { pending = ds; hover = null; draw(); return; }
+              const a = pending < ds ? pending : ds, b = pending < ds ? ds : pending;
+              apply({ from: a, to: b });
+            });
+            cell.addEventListener('mouseenter', () => { if (pending && hover !== ds) { hover = ds; draw(); } });
+            grid.appendChild(cell);
+          }
+          wkStart = addDaysYmd(wkStart, 7);
+        }
+        cal.appendChild(grid);
+        const hint = mk('div', 'stl-cal__hint');
+        hint.innerHTML = pending
+          ? `Start <b>${pending}</b>: click the end day, or the same day again for one day.`
+          : 'Click a start and an end day · the same day twice for one day · a <b>week number</b> for that week (Mon–Sun). <b>Bold</b> = forecast dates.';
+        cal.appendChild(hint);
+      }
+
+      function close() {
+        wrap.classList.remove('stl-range--open');
+        pending = null; hover = null;
+        try { doc().removeEventListener('mousedown', onDown, true); doc().removeEventListener('keydown', onKey, true); } catch (e) { /* window gone */ }
+      }
+      const onDown = e => { if (!wrap.contains(e.target)) close(); };
+      const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+      field.addEventListener('click', () => {
+        if (wrap.classList.contains('stl-range--open')) { close(); return; }
+        const base = curveSel?.from || getCurveIndex().maxDate || ymdOf(Date.now());
+        month = base.slice(0, 8) + '01';
+        pending = null; hover = null;
+        draw();
+        wrap.classList.add('stl-range--open');
+        doc().addEventListener('mousedown', onDown, true);
+        doc().addEventListener('keydown', onKey, true);
+      });
+      const step = dir => {
+        if (!curveSel) return;
+        const n = (daysBetween(curveSel.from, curveSel.to) + 1) * dir;
+        apply({ from: addDaysYmd(curveSel.from, n), to: addDaysYmd(curveSel.to, n) });
+      };
+      prev.addEventListener('click', () => step(-1));
+      next.addEventListener('click', () => step(1));
+
+      function update() {
+        const idx = getCurveIndex();
+        const star = curveSel && curveSelInfluenced(idx, curveSel) ? '★ ' : '';
+        field.textContent = curveSel ? `${star}${curveSelLabel(curveSel)}` : 'No departure dates';
+        prev.disabled = next.disabled = field.disabled = !idx.minDate;
+        if (wrap.classList.contains('stl-range--open')) draw();
+      }
+      return { update, close };
+    }
+    const curvePicker = createRangePicker(elCurveRange, () => renderCurve());
+
+    function renderCurveTable(rows, elCurveTable) {
       elCurveTable.innerHTML = '';
       if (!rows.length) return;
 
@@ -5312,28 +7644,70 @@ function renderTriage() {
       });
     }
 
-    function renderCurve() {
-      if (chartCurve) { chartCurve.destroy(); chartCurve = null; }
+    function destroyCurveCharts() {
+      Object.keys(curveCharts).forEach(k => { curveCharts[k]?.destroy(); delete curveCharts[k]; });
+    }
 
-      const idx = getCurveIndex();
-      const fw = idx.weeks.find(w => w.key === elCurveWeek.value);
-      const typeLabel = hasBothTypes ? `${analysisType.toUpperCase()} · ` : '';
-      const statusSlot = modalEl.querySelector('#curve-status');
-      statusSlot.innerHTML = '';
-      modalEl.querySelector('#curve-subtitle').textContent = fw
-        ? `— ${typeLabel}${depLabel(elDep.value)} · ${fw.year}-W${String(fw.week).padStart(2, '0')} · ${curveScale === 'index' ? 'index vs historical median' : 'raw'}`
+    // One legend above the Lambda and Alpha charts; a click shows/hides that line in both.
+    function renderCurveLegend(datasets) {
+      const box = modalEl.querySelector('#stl-curve-legend');
+      box.innerHTML = '';
+      (datasets || []).filter(d => !d._band && d._key).forEach(d => {
+        const item = mk('span', `curve-legend__item${curveHidden.has(d._key) ? ' curve-legend__item--off' : ''}`);
+        item.title = 'Click to show / hide in both charts';
+        const sw = mk('span', 'curve-legend__sw');
+        const doc = box.ownerDocument;
+        const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('width', '22'); svg.setAttribute('height', '10');
+        const line = doc.createElementNS('http://www.w3.org/2000/svg', 'line');
+        [['x1', 1], ['y1', 5], ['x2', 21], ['y2', 5], ['stroke', d.borderColor], ['stroke-width', 2]].forEach(([a, v]) => line.setAttribute(a, v));
+        if (d.borderDash?.length) line.setAttribute('stroke-dasharray', d.borderDash.join(' '));
+        const dot = doc.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        [['cx', 11], ['cy', 5], ['r', 3], ['fill', d.borderColor]].forEach(([a, v]) => dot.setAttribute(a, v));
+        svg.append(line, dot); sw.appendChild(svg);
+        item.append(sw, mk('span', null, d.label));
+        item.addEventListener('click', () => {
+          const off = !curveHidden.has(d._key);
+          off ? curveHidden.add(d._key) : curveHidden.delete(d._key);
+          item.classList.toggle('curve-legend__item--off', off);
+          Object.values(curveCharts).forEach(ch => {
+            ch.data.datasets.forEach((ds, i) => { if (ds._key === d._key) ch.setDatasetVisibility(i, !off); });
+            ch.update('none');
+          });
+        });
+        box.appendChild(item);
+      });
+    }
+
+    function renderCurve() {
+      destroyCurveCharts();
+      let legendSets = null;
+      const sel = curveSel;
+      modalEl.querySelector('#curve-status').innerHTML = '';
+      modalEl.querySelector('#curve-subtitle').textContent = sel
+        ? `— ${depLabel(elDep.value)} · ${curveSelLabel(sel)} · ${curveScale === 'index' ? 'index vs historical median' : 'raw'}`
         : '';
       elCurveLog.disabled = curveScale === 'index';
+      curveTypes.forEach(t => { legendSets = renderCurvePart(t, sel) || legendSets; });
+      renderCurveLegend(legendSets);
+    }
 
-      if (!fw) {
-        showChartMessage(curveCanvas, 'No forecast departure weeks available');
-        renderCurveTable([]);
+    function renderCurvePart(type, sel) {
+      const part = curveParts[curveKey(type)];
+      const curveCanvas = part.canvas;
+      const statusSlot = part.status;
+      statusSlot.innerHTML = '';
+
+      if (!sel) {
+        showChartMessage(curveCanvas, 'No departure dates available');
+        renderCurveTable([], part.table);
         return;
       }
 
+      const idx = getCurveTypeIndex(type);
       const rows = allDcps.map(dcp => {
-        const row = curveRow(idx, dcp, fw);
-        row.assess = assessFor(curType(), dcp, elDep.value);
+        const row = curveRowRange(idx, dcp, sel);
+        row.assess = assessFor(type, dcp, elDep.value);
         return row;
       });
 
@@ -5346,10 +7720,10 @@ function renderTriage() {
       strip.appendChild(guideLink());
       statusSlot.appendChild(strip);
 
-      renderCurveTable(rows);
+      renderCurveTable(rows, part.table);
 
       if (!rows.some(r => r.sys != null || r.inf != null || r.act != null)) {
-        showChartMessage(curveCanvas, 'No data for this week');
+        showChartMessage(curveCanvas, 'No data for these dates');
         return;
       }
       hideChartMessage(curveCanvas);
@@ -5383,9 +7757,9 @@ function renderTriage() {
         datasets.push({ _key: null, _band: true, label: 'Historical = 1.0', data: rows.map(() => 1),
           borderColor: '#94a3b8', borderDash: [2, 3], borderWidth: 1, pointRadius: 0 });
       }
-      datasets.forEach(d => { d.backgroundColor ??= 'transparent'; d.spanGaps = false; });
+      datasets.forEach(d => { d.backgroundColor ??= 'transparent'; d.spanGaps = false; d.hidden = !!d._key && curveHidden.has(d._key); });
 
-      chartCurve = new Chart(curveCanvas.getContext('2d'), {
+      curveCharts[curveKey(type)] = new Chart(curveCanvas.getContext('2d'), {
         type: 'line',
         data: { labels: rows.map(r => `DCP ${r.dcp}`), datasets },
         options: {
@@ -5394,13 +7768,7 @@ function renderTriage() {
           devicePixelRatio: hostWin().devicePixelRatio || 1,
           interaction: { mode: 'index', intersect: false },
           plugins: {
-            legend: {
-              position: 'top',
-              labels: {
-                usePointStyle: true, boxWidth: 8,
-                filter: (item, data) => !data.datasets[item.datasetIndex]._band
-              }
-            },
+            legend: { display: false },   // shared legend above both charts (renderCurveLegend)
             tooltip: {
               filter: ctx => !ctx.dataset._band && ctx.parsed.y != null,
               callbacks: {
@@ -5425,16 +7793,16 @@ function renderTriage() {
                 display: true,
                 text: curveScale === 'index'
                   ? 'Index (1.0 = historical median for this DCP)'
-                  : (hasBothTypes ? analysisType : 'value')
+                  : (type || 'value')
               },
               grid: { color: '#f1f5f9' }
             }
           }
         }
       });
+      return datasets;
     }
 
-    elCurveWeek.addEventListener('change', renderCurve);
     elCurveLog.addEventListener('change', () => { curveLog = elCurveLog.checked; renderCurve(); });
     elCurveScale.addEventListener('click', e => {
       if (!e.target.matches('button')) return;
@@ -5455,8 +7823,11 @@ function renderTriage() {
         const el = modalEl.querySelector(sel);
         if (el) el.style.display = on ? '' : 'none';
       };
-      const noSelectors = name === 'quality' || name === 'guide' || name === 'week-clusters';
-      show('#stl-ctl-type', !noSelectors);
+      const noSelectors = name === 'quality' || name === 'guide' || name === 'week-clusters' || name === 'ask';
+      show('#stl-ctl-type', !noSelectors && name !== 'booking-curve');   // Demand Profile shows Lambda and Alpha together
+      // Departure Time sits between "Departure dates" and "Scale" on the Demand Profile tab
+      if (name === 'booking-curve') { if (elDepCtl.parentElement !== elCurveDepSlot) elCurveDepSlot.appendChild(elDepCtl); }
+      else if (elDepCtl.parentElement !== depCtlHome.parent) depCtlHome.parent.insertBefore(elDepCtl, depCtlHome.next);
       show('#stl-ctl-dcp', name === 'time-series' || name === 'diagnostics' || name === 'correlation');
       show('#stl-ctl-dep', !noSelectors && name !== 'triage');
       show('#stl-ctl-expand', name === 'time-series');
@@ -5470,10 +7841,11 @@ function renderTriage() {
       panels.forEach(p => p.classList.toggle('active', p.dataset.panel === name));
       applyTabControls(name);
       if (name === 'diagnostics') { renderHeatmap(); renderResid(); renderQuadrant(); }
-      if (name === 'booking-curve') { populateCurveWeeks(); renderCurve(); }
+      if (name === 'booking-curve') { populateCurveRange(); renderCurve(); }
       if (name === 'quality') renderQuality();
       if (name === 'guide') renderGuide();
       if (name === 'triage') renderTriage();
+      if (name === 'ask') renderAsk();
       if (name === 'correlation') renderCorrelation();
       if (name === 'week-clusters') renderWeekClusters();
       hostWin().requestAnimationFrame(refreshCharts);
@@ -5490,7 +7862,7 @@ function renderTriage() {
         renderQuadrant();
       }
       if (isPanelActive('booking-curve')) {
-        populateCurveWeeks();
+        populateCurveRange();
         renderCurve();
       }
       if (isPanelActive('quality')) renderQuality();
@@ -5537,6 +7909,7 @@ function renderTriage() {
       e.target.classList.add('active');
       scaleMode = e.target.dataset.mode;
       renderSeas();
+      if (showYoy) renderTs();                                  // Auto YoY pattern follows the chart's scale
     });
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -5560,9 +7933,13 @@ function renderTriage() {
       const up = () => {
         header.removeEventListener('pointermove', move);
         header.removeEventListener('pointerup', up);
+        header.removeEventListener('pointercancel', up);
+        header.removeEventListener('lostpointercapture', up);
       };
       header.addEventListener('pointermove', move);
       header.addEventListener('pointerup', up);
+      header.addEventListener('pointercancel', up);           // touch interrupted, window lost focus …
+      header.addEventListener('lostpointercapture', up);
     });
 
     function rerenderIn(win) {
@@ -5576,7 +7953,7 @@ function renderTriage() {
     function refreshCharts() {
       if (!modalEl.isConnected) { sizeObserver?.disconnect(); return; }
       const dpr = hostWin().devicePixelRatio || 1;
-      [...allTsCharts(), ...allSeasCharts(), chartCurve, chartResid, chartDemand, chartWc].forEach(c => {
+      [...allTsCharts(), ...allSeasCharts(), ...Object.values(curveCharts), chartResid, chartDemand, chartWc].forEach(c => {
         if (!c) return;
         c.options.devicePixelRatio = dpr;
         c.resize();
@@ -5602,7 +7979,7 @@ function renderTriage() {
     function destroyCharts() {
       destroyTsCharts();
       destroySeasCharts();
-      if (chartCurve) { chartCurve.destroy(); chartCurve = null; }
+      destroyCurveCharts();
       if (chartResid) { chartResid.destroy(); chartResid = null; }
       if (chartDemand) { chartDemand.destroy(); chartDemand = null; }
       if (chartWc) { chartWc.destroy(); chartWc = null; }
@@ -5666,14 +8043,21 @@ function renderTriage() {
     }
 
     modalEl.querySelector('.stl-modal__popout').onclick = popOut;
-    modalEl.querySelector('.stl-modal__x').onclick = () => {
+    function dispose() {
+      if (closing) return;
       closing = true;
       closeDemandPopup();
+      unbindDrawEsc();
       sizeObserver?.disconnect();
+      clearTimeout(sizeTimer);
       destroyCharts();
-      if (popWin) popWin.close();
+      if (popWin) { try { popWin.close(); } catch (e) { /* already closed */ } popWin = null; }
+      Chart.defaults.font.size = 11;
       overlay.remove();
-    };
+      if (disposeActiveModal === dispose) disposeActiveModal = null;
+    }
+    disposeActiveModal = dispose;
+    modalEl.querySelector('.stl-modal__x').onclick = dispose;
 
     renderMeta();
     applyTabControls('time-series');
@@ -5795,11 +8179,11 @@ function renderTriage() {
   }
 
   // >>> RM LOCAL ENGINE >>>
-  // The STL/YoY engine and its runner are in lib/rm-local-engine.js
-  // (github.com/gmartins-tp/scripts), loaded by the @require line in the
+  // The STL/YoY engine and its runner are in engine/rm-local-engine.js
+  // (github.com/gmartins-tp/scripts, folder engine/), loaded by the @require line in the
   // header: pinned to a git tag and checked with sha256 by Tampermonkey.
   // That file defines the global RMLocalEngine.
-  const RM_ENGINE_SERIES = '1.1';             // accepted engine versions: 1.1.x
+  const RM_ENGINE_SERIES = '1.4';             // accepted engine versions: 1.4.x (STL settings need >= 1.2, STR >= 1.4)
   let rmEngineChecked = false;
 
   function rmEngine() {
@@ -5816,19 +8200,584 @@ function renderTriage() {
     return lib;
   }
 
+  // Value columns per analysis type (main run and the per-weekday runs use the same ones)
+  const ENGINE_VALUE_COLS = {
+    alpha:  { value_col: "Final Alpha Seasonal",  influenced_col: "Final Alpha Influenced" },
+    lambda: { value_col: "Final Lambda Seasonal", influenced_col: "Final Lambda Influenced" },
+  };
   function runLocalJob(payload, opts) {
     try { return rmEngine().runLocalJob(payload, opts); } catch (e) { return Promise.reject(e); }
   }
+
+  // STL settings for the two yearly STL stages (engine payload keys seasonal_deg / stl_extend).
+  // Saved in Tampermonkey storage; the defaults give the same results as before 0.33.0.
+  const STL_SETTINGS_KEY = 'hf_stl_settings';
+  // seasonal_method: 'stl' (seasonal_deg 1 / 0) or 'str' (stR.AutoSTRAsync; seasonal_deg not used)
+  const STL_DEFAULT = Object.freeze({ seasonal_deg: 1, stl_extend: false, seasonal_method: 'stl' });
+  function normStl(o) {
+    const str = o?.seasonal_method === 'str';
+    return { seasonal_deg: str ? 1 : Number(o?.seasonal_deg) === 0 ? 0 : 1, stl_extend: o?.stl_extend === true,
+             seasonal_method: str ? 'str' : 'stl' };
+  }
+  // Seasonal fit <select> value ↔ settings
+  const stlSelValue = o => (o.seasonal_method === 'str' ? 'str' : String(o.seasonal_deg));
+  const stlFromSel = (v, extend) => normStl({ seasonal_method: v === 'str' ? 'str' : 'stl', seasonal_deg: v === '0' ? 0 : 1, stl_extend: extend });
+  function stlSettings() {
+    let s;
+    try {
+      const v = typeof GM_getValue === 'function' ? GM_getValue(STL_SETTINGS_KEY, null) : null;
+      const o = typeof v === 'string' ? JSON.parse(v) : v;
+      s = o && typeof o === 'object' ? normStl(o) : { ...STL_DEFAULT };
+    } catch (e) { s = { ...STL_DEFAULT }; }
+    if (s.seasonal_method === 'str' && strBlocker()) s.seasonal_method = 'stl';   // saved STR, but STR cannot run here
+    return s;
+  }
+  function saveStlSettings(o) {
+    try { if (typeof GM_setValue === 'function') GM_setValue(STL_SETTINGS_KEY, JSON.stringify(normStl(o))); }
+    catch (e) { console.warn('[RM AI] could not save STL settings', e); }
+  }
+  // Cache key suffix: none for the defaults, so results cached before 0.33.0 stay valid
+  const stlSuffix = o => (o.seasonal_method === 'str' ? '_str' : o.seasonal_deg === 0 ? '_sd0' : '') + (o.stl_extend ? '_ext' : '');
+  const stlLabel = o => `Seasonal fit ${o.seasonal_method === 'str' ? 'STR (AutoSTRAsync)' : o.seasonal_deg === 0 ? 'flat (0)' : 'line (1)'}` +
+    ` · End extension ${o.stl_extend ? 'on' : 'off'}`;
+  // '' when STR can run; else why not (engine older than 1.3, or stR.js not loaded)
+  function strBlocker() {
+    try {
+      const [a, b] = String(rmEngine().VERSION).split('.').map(Number);
+      if (!(a > 1 || (a === 1 && b >= 4))) return 'the local engine is older than 1.4. Update rm-local-engine.js.';
+    } catch (e) { return 'the local engine did not load.'; }
+    const lib = typeof stR !== 'undefined' ? stR : (typeof window !== 'undefined' ? window.stR : undefined);
+    return lib && typeof lib.AutoSTRAsync === 'function' ? '' : 'stR.js did not load. Check its @require line.';
+  }
+  function engineHasStlSettings() {
+    try {
+      const [a, b] = String(rmEngine().VERSION).split('.').map(Number);
+      return a > 1 || (a === 1 && b >= 2);
+    } catch (e) { return false; }
+  }
   // <<< RM LOCAL ENGINE <<<
+
+  // >>> PARQUET → SHAREPOINT >>>
+  // The export code is in rm-parquet-sp.js (github.com/gmartins-tp/scripts, folder engine/), loaded by @require; it defines
+  // RMParquetSP. Settings stay here. After each run that downloads data (not cache hits), the unified CSV is saved as Parquet
+  // to PARQUET_SP_CONFIG.folder as {origin}_{destination}_{download date}.parquet, only if not there yet. Never blocks the analysis.
+  const RM_PARQUET_SERIES = '1.0';           // accepted rm-parquet-sp.js versions: 1.0.x
+  const PARQUET_SP_CONFIG = Object.freeze({
+    enabled: true,
+    siteUrl: 'https://tapnet.sharepoint.com/sites/GR',
+    folder: '/sites/GR/Shared Documents/Demand/teste',
+    codec: 'ZSTD',                           // 'ZSTD' or 'SNAPPY'
+    zstdLevel: 9,                            // 1 (fast) … 19 (smallest)
+  });
+  let rmParquetReady = false;
+  function rmParquet() {
+    const lib = typeof RMParquetSP !== 'undefined' ? RMParquetSP : null;
+    if (!lib || typeof lib.save !== 'function') {
+      throw new Error('rm-parquet-sp.js did not load. Check its @require line in the script header, then bump @version so the script manager downloads it.');
+    }
+    if (!rmParquetReady) {
+      rmParquetReady = true;
+      lib.configure(PARQUET_SP_CONFIG);
+      if (!String(lib.VERSION).startsWith(RM_PARQUET_SERIES + '.')) {
+        console.warn(`[RM AI] rm-parquet-sp.js is v${lib.VERSION}; this script expects v${RM_PARQUET_SERIES}.x`);
+        spToast(`rm-parquet-sp.js is v${lib.VERSION}; this script expects v${RM_PARQUET_SERIES}.x. Update the @require line.`, 'error', 20000);
+      }
+    }
+    return lib;
+  }
+  function saveDownloadToSharePoint(csvString, origin, destination) {
+    if (!PARQUET_SP_CONFIG.enabled || !csvString) return Promise.resolve();
+    let lib;
+    try { lib = rmParquet(); }
+    catch (e) { console.error('[RM AI]', e); spToast(`Could not save to SharePoint:\n${e.message}`, 'error', 20000); return Promise.resolve(); }
+    return lib.save(csvString, origin, destination, { uiVersion: UI_VERSION, toast: spToast });
+  }
+  // Tampermonkey / ScriptCat menu: Parquet writer + upload with a 3-row file
+  try {
+    GM_registerMenuCommand('Test: Parquet → SharePoint', () => {
+      try { rmParquet().selfTest({ toast: spToast }); }
+      catch (e) { console.error('[RM AI] Parquet test failed', e); spToast(`Parquet test FAILED:\n${e.message}`, 'error', 30000); }
+    });
+  } catch { /* menu not available */ }
+  // <<< PARQUET → SHAREPOINT <<<
+
+  // Toast (bottom right): used by the SharePoint export and the AI test log
+
+  const spToast = (() => {
+    let el = null, timer = null;
+    return (text, kind = 'info', ms = 8000) => {
+      try {
+        if (!el || !el.isConnected) {
+          el = document.createElement('div');
+          el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:420px;padding:10px 14px;' +
+            'border-radius:6px;font:12px/1.4 Arial,sans-serif;color:#fff;box-shadow:0 4px 14px rgba(0,0,0,.25);white-space:pre-line;cursor:pointer';
+          el.title = 'Click to close';
+          el.addEventListener('click', () => { el.style.display = 'none'; });
+          document.body.appendChild(el);
+        }
+        el.style.background = kind === 'error' ? '#b91c1c' : kind === 'ok' ? '#15803d' : '#334155';
+        el.textContent = text;
+        el.style.display = 'block';
+        clearTimeout(timer);
+        if (ms) timer = setTimeout(() => { el.style.display = 'none'; }, ms);
+      } catch { /* no page body */ }
+    };
+  })();
+
+  // GM_xmlhttpRequest as a promise; sends the browser's cookies (SharePoint sign-in)
+  function gmReq(method, url, { headers = {}, data, responseType } = {}) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method, url, data, responseType, anonymous: false, timeout: 120000,
+        headers: { Accept: 'application/json;odata=nometadata', ...headers },
+        onload: resolve,
+        onerror: e => reject(new Error(`Network error (${e?.error || 'blocked'}) on ${url}`)),
+        ontimeout: () => reject(new Error(`Timeout on ${url}`)),
+      });
+    });
+  }
+
+  // ES module linker for the local AI loader: downloads the module text with GM_xmlhttpRequest and links it here
+  // (the PROS page's Content Security Policy blocks native imports from esm.sh).
+  async function linkEsm(entry) {
+    const done = new Map();
+    const load = async (url, depth) => {
+      if (done.has(url)) return done.get(url);
+      if (depth > 25) throw new Error('module chain too deep');
+      const exp = {};
+      done.set(url, exp);
+      const r = await gmReq('GET', url, { headers: { Accept: '*/*' } });
+      if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status} on ${url}`);
+      const base = r.finalUrl || url;
+      let src = r.responseText;
+      const abs = s => new URL(s, base).href;
+      const deps = [], tail = [];
+      const dep = s => { const u = abs(s); let k = deps.findIndex(d => d === u); if (k < 0) { deps.push(u); k = deps.length - 1; } return `__m[${k}]`; };
+      const names = s => s.split(',').map(x => x.trim()).filter(Boolean).map(x => x.split(/\s+as\s+/));
+      src = src
+        .replace(/\bimport\.meta\.url\b/g, JSON.stringify(base))
+        .replace(/\bexport\s*\*\s*from\s*["']([^"']+)["'];?/g, (_, s) => { tail.push(`__star(${dep(s)});`); return ''; })
+        .replace(/\bexport\s*\{([^}]*)\}\s*from\s*["']([^"']+)["'];?/g, (_, l, s) => {
+          const m = dep(s); names(l).forEach(([a, b]) => tail.push(`__exp[${JSON.stringify(b || a)}]=${m}[${JSON.stringify(a)}];`)); return ''; })
+        .replace(/\bimport\s*\*\s*as\s+([\w$]+)\s*from\s*["']([^"']+)["'];?/g, (_, n, s) => `const ${n}=${dep(s)};`)
+        .replace(/\bimport\s*([\w$]+)\s*,\s*\{([^}]*)\}\s*from\s*["']([^"']+)["'];?/g, (_, d, l, s) => {
+          const m = dep(s); return `const ${d}=${m}.default,{${names(l).map(([a, b]) => b ? `${a}:${b}` : a).join(',')}}=${m};`; })
+        .replace(/\bimport\s*\{([^}]*)\}\s*from\s*["']([^"']+)["'];?/g, (_, l, s) =>
+          `const {${names(l).map(([a, b]) => b ? `${a}:${b}` : a).join(',')}}=${dep(s)};`)
+        .replace(/\bimport\s+([\w$]+)\s+from\s*["']([^"']+)["'];?/g, (_, n, s) => `const ${n}=${dep(s)}.default;`)
+        .replace(/\bimport\s*["']([^"']+)["'];?/g, (_, s) => { dep(s); return ''; })
+        .replace(/\bexport\s*\{([^}]*)\};?/g, (_, l) => { names(l).forEach(([a, b]) => tail.push(`__exp[${JSON.stringify(b || a)}]=${a};`)); return ''; })
+        .replace(/\bexport\s+default\s+/g, '__exp.default=')
+        .replace(/\bexport\s+(async\s+function\*?|function\*?|class|const|let|var)\s+([\w$]+)/g, (_, k, n) => { tail.push(`__exp[${JSON.stringify(n)}]=${n};`); return `${k} ${n}`; });
+      const mods = [];
+      for (const u of deps) mods.push(await load(u, depth + 1));
+      const star = m => { for (const k of Object.keys(m)) if (k !== 'default' && !(k in exp)) exp[k] = m[k]; };
+      new Function('__m', '__exp', '__star', `"use strict";\n${src}\n;${tail.join('\n')}`)(mods, exp, star);
+      return exp;
+    };
+    return load(entry, 0);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // LOCAL AI ASSISTANT (TEST) — WebLLM running on this computer's graphics card (WebGPU)
+  // Nothing is sent to a server: the model is downloaded once (browser storage) and runs in this page.
+  // The script computes every number; the model only reads a short fact sheet and writes a recommendation.
+  // ═══════════════════════════════════════════════════════════════════════
+  const AI_LIB_URLS = [
+    'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2/+esm',
+    'https://esm.sh/@mlc-ai/web-llm@0.2?bundle',
+  ];
+  // q4f16 when the graphics card has 16-bit shaders, else q4f32. gb = approximate one-off download.
+  const AI_MODELS = [
+    { base: 'Qwen2.5-3B-Instruct',   label: 'Qwen 2.5 · 3B (recommended)', gb: 1.7 },
+    { base: 'Qwen2.5-1.5B-Instruct', label: 'Qwen 2.5 · 1.5B (light, faster)', gb: 0.9 },
+    { base: 'Llama-3.2-3B-Instruct', label: 'Llama 3.2 · 3B', gb: 1.8 },
+    { base: 'Phi-4-mini-instruct',   label: 'Phi-4 mini · 3.8B', gb: 2.2 },
+    { base: 'Qwen3-4B',              label: 'Qwen 3 · 4B (slower)', gb: 2.3 },
+  ];
+  const AI_PREFS_KEY = 'hf_ai_prefs';
+  const AI_LOG_KEY = 'hf_ai_log';
+  const AI_LOG_MAX = 300;
+  const AI_SCHEMA = {
+    type: 'object',
+    properties: {
+      recommendation: { type: 'string', enum: ['keep', 'review', 'reduce'] },
+      confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
+      summary: { type: 'string' },
+      reasons: { type: 'array', items: { type: 'string' } },
+      check_next: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['recommendation', 'confidence', 'summary', 'reasons', 'check_next'],
+  };
+  const AI_SYSTEM = [
+    'You are an assistant for an airline Revenue Management analyst at TAP Air Portugal.',
+    'The analyst has put an influence (a manual adjustment) on the system demand forecast of one series',
+    '(one market, one departure time, one DCP = booking window before departure). You get a fact sheet computed by a script.',
+    'Your job: say whether the influence looks reasonable, and why, so the analyst can decide faster.',
+    '',
+    'How to read the facts:',
+    '- metric Lambda = demand volume; Alpha = price sensitivity (willingness to pay). Positive influence % = the analyst raised the forecast.',
+    '- z = distance of a week from its usual seasonal level in past years, in historical standard deviations (trend and weekday removed).',
+    '  |z| <= 1.5 = inside the normal band; |z| > 1.5 = outside; |z| > 3 = far outside.',
+    '- z_system = the system forecast before the influence; z_influenced = after the influence. shift = z_influenced - z_system.',
+    '- script verdict: "Influence moves outside band" (most worrying), "Both outside band", "Influence brings back into band" (good sign), "Within band".',
+    '- series quality: Reliable / Caution (indicative only) / Unreliable (history cannot be trusted).',
+    '- holidays listed in a week can explain an unusual level (e.g. Easter, Christmas, Carnival).',
+    '- other_metric: the influence on the other metric (Alpha or Lambda) of the same series; opposite directions deserve a comment.',
+    '',
+    'Recommendation rules:',
+    '- keep: the influence keeps or brings the weeks inside the band, or a listed holiday/event clearly explains it.',
+    '- review: the influence moves weeks outside the band without a listed reason, or the series quality is Caution, or the facts are mixed.',
+    '- reduce: the influence pushes weeks far outside the band (|z| > 3) with no listed holiday or event and the series is Reliable.',
+    '- Unreliable series: recommend review with low confidence.',
+    '',
+    'Strict rules: use ONLY numbers that appear in the facts (copy them, do not compute new ones). Do not invent events, competitors or',
+    'causes that are not in the facts; if a cause is unknown, say what the analyst should check. Be short and concrete:',
+    'summary = 1 sentence; reasons = 2 to 4 short bullet sentences; check_next = 1 to 3 short items. Answer with the JSON object only.',
+  ].join('\n');
+
+  const ai = {
+    lib: null, libP: null, engine: null, modelId: null, loadP: null, gpu: null, cacheBackend: null,
+    status: 'idle', text: '', progress: 0, listeners: new Set(), queue: Promise.resolve(), steps: [],
+  };
+  const aiEmit = () => ai.listeners.forEach(f => { try { f(ai); } catch (e) { /* closed window */ } });
+  const aiSet = patch => { Object.assign(ai, patch); aiEmit(); };
+  const aiStep = msg => {
+    ai.steps.push(`${new Date().toISOString().slice(11, 19)}  ${msg}`);
+    if (ai.steps.length > 60) ai.steps.shift();
+    console.log('[RM AI] AI:', msg);
+    aiSet({ text: msg });
+  };
+  const aiPrefs = () => {
+    try { const v = GM_getValue(AI_PREFS_KEY, null); return (typeof v === 'string' ? JSON.parse(v) : v) || {}; } catch (e) { return {}; }
+  };
+  const aiSavePrefs = p => { try { GM_setValue(AI_PREFS_KEY, JSON.stringify({ ...aiPrefs(), ...p })); } catch (e) { /* not saved */ } };
+  const aiReadLog = () => {
+    try { const v = GM_getValue(AI_LOG_KEY, '[]'); const a = typeof v === 'string' ? JSON.parse(v) : v; return Array.isArray(a) ? a : []; }
+    catch (e) { return []; }
+  };
+  const aiWriteLog = a => { try { GM_setValue(AI_LOG_KEY, JSON.stringify(a.slice(-AI_LOG_MAX))); } catch (e) { /* not saved */ } };
+
+  // fetch() for the model files: the browser's own fetch first; if the page's security policy blocks a host,
+  // the same request through Tampermonkey (GM_xmlhttpRequest), returned as a normal Response.
+  const aiNativeFetch = (...a) => fetch(...a);
+  function aiGmFetch(url, init = {}) {
+    return new Promise((resolve, reject) => {
+      const headers = {};
+      const h = init.headers;
+      if (h) (typeof h.forEach === 'function' ? h.forEach((v, k) => { headers[k] = v; }) : Object.assign(headers, h));
+      GM_xmlhttpRequest({
+        method: init.method || 'GET', url, headers, data: init.body, responseType: 'arraybuffer', anonymous: true, timeout: 0,
+        onload: r => {
+          if (!r.status) { reject(new TypeError(`Download failed (no response) on ${url}`)); return; }
+          const hdr = new Headers();
+          String(r.responseHeaders || '').trim().split(/[\r\n]+/).forEach(line => {
+            const i = line.indexOf(':');
+            if (i > 0) { try { hdr.append(line.slice(0, i).trim(), line.slice(i + 1).trim()); } catch (e) { /* bad header */ } }
+          });
+          if (/\.wasm(\?|$)/.test(url)) hdr.set('content-type', 'application/wasm');
+          const empty = r.status === 204 || r.status === 304 || (init.method || 'GET').toUpperCase() === 'HEAD';
+          const res = new Response(empty ? null : r.response, { status: r.status, statusText: r.statusText || '', headers: hdr });
+          try { Object.defineProperty(res, 'url', { value: r.finalUrl || url }); } catch (e) { /* read-only */ }
+          resolve(res);
+        },
+        onerror: e => reject(new TypeError(`Download blocked (${e?.error || 'network'}) on ${url}`)),
+        ontimeout: () => reject(new TypeError(`Timeout on ${url}`)),
+      });
+    });
+  }
+  const aiGmHosts = new Set();
+  async function aiFetch(input, init) {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+    if (!url || /^(blob|data):/.test(url)) return aiNativeFetch(input, init);
+    const host = new URL(url, location.href).host;
+    if (!aiGmHosts.has(host)) {
+      try { return await aiNativeFetch(input, init); }
+      catch (e) {
+        if (init?.signal?.aborted) throw e;
+        aiGmHosts.add(host);
+        aiStep(`Direct download from ${host} blocked by the page; using Tampermonkey for it`);
+      }
+    }
+    return aiGmFetch(url, { ...(init || {}), method: init?.method || (typeof input === 'object' && input?.method) || 'GET' });
+  }
+  async function aiProbe(url, method) {
+    try { const r = await aiNativeFetch(url, { method, cache: 'no-store' }); return r.ok || r.status === 405; }
+    catch (e) { return false; }
+  }
+
+  // ES module bundle (jsDelivr "+esm" / esm.sh "?bundle"): only the import/export statements at the top and the
+  // export list at the end are rewritten, the code in between is left untouched. `shadow` names (fetch, navigator)
+  // are given to the module code as local variables.
+  async function linkBundle(entry, shadow = {}) {
+    const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+    const done = new Map();
+    const shadowNames = Object.keys(shadow), shadowVals = shadowNames.map(k => shadow[k]);
+    const load = async (url, depth) => {
+      if (done.has(url)) return done.get(url);
+      if (depth > 25) throw new Error('module chain too deep');
+      const exp = {};
+      done.set(url, exp);
+      const r = await gmReq('GET', url, { headers: { Accept: '*/*' } });
+      if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status} on ${url}`);
+      const base = r.finalUrl || url;
+      const parts = splitBundle(r.responseText);
+      const deps = [];
+      const dep = s => { const u = new URL(s, base).href; let k = deps.indexOf(u); if (k < 0) { deps.push(u); k = deps.length - 1; } return `__m[${k}]`; };
+      const pre = [], post = [];
+      const names = l => l.split(',').map(x => x.trim()).filter(Boolean).map(x => x.split(/\s+as\s+/).map(s => s.trim()));
+      for (const st of parts.head) {
+        if (st.kind === 'import') {
+          const m = dep(st.from);
+          if (st.def) pre.push(`const ${st.def}=${m}.default;`);
+          if (st.ns) pre.push(`const ${st.ns}=${m};`);
+          if (st.list != null) {
+            const ls = names(st.list);
+            if (ls.length) pre.push(`const {${ls.map(([a, b]) => (b ? `${JSON.stringify(a)}:${b}` : a)).join(',')}}=${m};`);
+          }
+        } else if (st.kind === 'bare') dep(st.from);
+        else if (st.kind === 'star') post.push(st.as ? `__exp[${JSON.stringify(st.as)}]=${dep(st.from)};` : `__star(${dep(st.from)});`);
+        else if (st.kind === 'from') {
+          const m = dep(st.from);
+          names(st.list).forEach(([a, b]) => post.push(`__exp[${JSON.stringify(b || a)}]=${m}[${JSON.stringify(a)}];`));
+        }
+      }
+      for (const st of parts.tail) {
+        if (st.kind === 'list') names(st.list).forEach(([a, b]) => post.push(`__exp[${JSON.stringify(b || a)}]=${a};`));
+        else if (st.kind === 'default') post.push(`__exp.default=(${st.expr});`);
+      }
+      const mods = [];
+      for (const u of deps) mods.push(await load(u, depth + 1));
+      const star = m => { for (const k of Object.keys(m)) if (k !== 'default' && !(k in exp)) exp[k] = m[k]; };
+      const body = parts.body.replace(/\bimport\.meta\.url\b/g, JSON.stringify(base));
+      const fn = new AsyncFn('__m', '__exp', '__star', ...shadowNames, `"use strict";\n${pre.join('\n')}\n${body}\n;${post.join('\n')}`);
+      await fn(mods, exp, star, ...shadowVals);
+      return exp;
+    };
+    return load(entry, 0);
+  }
+  // → { head: [statements], body, tail: [statements] }
+  function splitBundle(src) {
+    let i = 0;
+    const n = src.length;
+    const skip = () => {
+      for (;;) {
+        while (i < n && /\s/.test(src[i])) i++;
+        if (src.startsWith('/*', i)) { const j = src.indexOf('*/', i + 2); i = j < 0 ? n : j + 2; continue; }
+        if (src.startsWith('//', i)) { const j = src.indexOf('\n', i); i = j < 0 ? n : j + 1; continue; }
+        break;
+      }
+    };
+    const RX = [
+      ['import', /import\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?(?:\{([^}]*)\}\s*)?from\s*(["'])([^"']+)\4\s*;?/y],
+      ['bare', /import\s*(["'])([^"']+)\1\s*;?/y],
+      ['star', /export\s*\*\s*(?:as\s+([\w$]+)\s*)?from\s*(["'])([^"']+)\2\s*;?/y],
+      ['from', /export\s*\{([^}]*)\}\s*from\s*(["'])([^"']+)\2\s*;?/y],
+    ];
+    const head = [];
+    outer: for (;;) {
+      skip();
+      for (const [kind, rx] of RX) {
+        rx.lastIndex = i;
+        const m = rx.exec(src);
+        if (!m) continue;
+        if (kind === 'import') head.push({ kind, def: m[1], ns: m[2], list: m[3], from: m[5] });
+        else if (kind === 'bare') head.push({ kind, from: m[2] });
+        else if (kind === 'star') head.push({ kind, as: m[1], from: m[3] });
+        else head.push({ kind, list: m[1], from: m[3] });
+        i = rx.lastIndex;
+        continue outer;
+      }
+      break;
+    }
+    let end = n;
+    const tail = [];
+    const TAIL = [
+      ['ws', /(?:\s|\/\/[^\n]*|\/\*(?:[^*]|\*(?!\/))*\*\/)+$/],
+      ['list', /export\s*\{([^}]*)\}\s*;?$/],
+      ['default', /export\s+default\s+([\w$.]+|null|\{\s*\})\s*;?$/],
+    ];
+    for (let guard = 0; guard < 20; guard++) {
+      const s = src.slice(Math.max(i, end - 20000), end);
+      let hit = false;
+      for (const [kind, rx] of TAIL) {
+        const m = rx.exec(s);
+        if (!m || !m[0].length) continue;
+        end -= m[0].length;
+        if (kind === 'list') tail.unshift({ kind, list: m[1] });
+        else if (kind === 'default') tail.unshift({ kind, expr: m[1] });
+        hit = true;
+        break;
+      }
+      if (!hit) break;
+    }
+    return { head, body: src.slice(i, end), tail };
+  }
+
+  async function aiCheckGpu() {
+    if (ai.gpu) return ai.gpu;
+    const navs = [typeof navigator !== 'undefined' ? navigator : null,
+                  typeof unsafeWindow !== 'undefined' ? unsafeWindow.navigator : null].filter(Boolean);
+    const nav = navs.find(x => x.gpu);
+    if (!nav) throw new Error('WebGPU is not available in this browser. Use a recent Chrome or Edge, and check chrome://gpu (WebGPU: Hardware accelerated).');
+    const adapter = await nav.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('WebGPU is present, but the browser gave no graphics adapter (blocked by browser policy or driver).');
+    const info = adapter.info || {};
+    ai.gpu = {
+      nav, f16: adapter.features.has('shader-f16'),
+      name: [info.vendor, info.architecture, info.description].filter(Boolean).join(' · ') || 'graphics adapter',
+      maxBufMB: Math.round((adapter.limits?.maxStorageBufferBindingSize || 0) / 1048576),
+    };
+    return ai.gpu;
+  }
+  const aiModelId = (base, gpu) => `${base}-${gpu?.f16 ? 'q4f16_1' : 'q4f32_1'}-MLC`;
+
+  function aiLoadLib(gpu) {
+    if (ai.lib) return Promise.resolve(ai.lib);
+    if (ai.libP) return ai.libP;
+    ai.libP = (async () => {
+      const ok = m => m && typeof m.CreateMLCEngine === 'function' && m.prebuiltAppConfig;
+      const errs = [];
+      for (const url of AI_LIB_URLS) {
+        aiStep(`Loading WebLLM library from ${new URL(url).host}…`);
+        try { const m = await linkBundle(url, { fetch: aiFetch, navigator: gpu.nav }); if (ok(m)) return (ai.lib = m); errs.push(`${url}: no CreateMLCEngine`); }
+        catch (e) { errs.push(`${new URL(url).host} (bundle): ${e.message}`); }
+        try { const m = await linkEsm(url); if (ok(m)) return (ai.lib = m); errs.push(`${url}: no CreateMLCEngine (link)`); }
+        catch (e) { errs.push(`${new URL(url).host} (link): ${e.message}`); }
+      }
+      throw new Error(`WebLLM library did not load: ${errs.join(' | ')}`);
+    })();
+    ai.libP.catch(() => { ai.libP = null; });
+    return ai.libP;
+  }
+
+  // Load (or switch to) a model; one load at a time.
+  function aiLoadModel(base) {
+    if (ai.loadP) return ai.loadP;
+    const p = (async () => {
+      aiSet({ status: 'loading', progress: 0 });
+      aiStep('Checking WebGPU…');
+      const gpu = await aiCheckGpu();
+      aiStep(`WebGPU OK: ${gpu.name}${gpu.f16 ? ' · 16-bit shaders' : ' · no 16-bit shaders (q4f32 models)'}`);
+      const lib = await aiLoadLib(gpu);
+      const id = aiModelId(base, gpu);
+      if (ai.engine && ai.modelId === id) return ai.engine;
+      const rec = lib.prebuiltAppConfig.model_list.find(m => m.model_id === id);
+      if (!rec) throw new Error(`Model ${id} is not in this WebLLM version. Pick another model.`);
+      if (!ai.cacheBackend) {
+        const modelBase = rec.model.replace(/\/+$/, '') + (/\/resolve\//.test(rec.model) ? '/' : '/resolve/main/');
+        const direct = await aiProbe(modelBase + 'mlc-chat-config.json', 'GET') && await aiProbe(rec.model_lib, 'HEAD');
+        ai.cacheBackend = direct ? 'cache' : 'indexeddb';
+        aiStep(direct ? 'Direct downloads allowed (browser cache storage)'
+                      : 'Direct downloads blocked by the page: downloading through Tampermonkey (IndexedDB storage)');
+      }
+      aiStep(`Loading ${id} (first time: download ~${AI_MODELS.find(m => m.base === base)?.gb ?? '?'} GB, then from browser storage)…`);
+      const appConfig = { ...lib.prebuiltAppConfig, cacheBackend: ai.cacheBackend, useIndexedDBCache: ai.cacheBackend === 'indexeddb' };
+      // Qwen models: 8k context (room for the Ask AI lookups); others keep their default
+      const chatOpts = /^Qwen/i.test(base) ? { context_window_size: 8192 } : undefined;
+      const ctx = chatOpts?.context_window_size || rec.overrides?.context_window_size || 4096;
+      const initProgressCallback = r => aiSet({ progress: Number.isFinite(r?.progress) ? r.progress : ai.progress, text: r?.text || ai.text });
+      if (ai.engine) {
+        try { ai.engine.setInitProgressCallback?.(initProgressCallback); } catch (e) { /* old version */ }
+        await ai.engine.reload(id, chatOpts);
+      } else {
+        ai.engine = await lib.CreateMLCEngine(id, { appConfig, initProgressCallback }, chatOpts);
+      }
+      aiSavePrefs({ model: base });
+      aiSet({ modelId: id, progress: 1, ctx });
+      aiStep(`Ready: ${id}`);
+      return ai.engine;
+    })();
+    ai.loadP = p;
+    p.then(() => aiSet({ status: 'ready' }), e => { aiStep(`Error: ${e?.message || e}`); aiSet({ status: 'error' }); })
+      .then(() => { if (ai.loadP === p) ai.loadP = null; });
+    return p;
+  }
+  async function aiUnload() {
+    const e = ai.engine;
+    aiSet({ engine: null, modelId: null, status: 'idle', progress: 0 });
+    try { await e?.unload?.(); } catch (err) { /* already gone */ }
+    aiStep('Model unloaded (graphics memory freed; files stay in browser storage)');
+    aiSet({ status: 'idle' });
+  }
+
+  // One answer at a time (queued). onText gets the text so far while it is written.
+  function aiChat(messages, { onText, json = true, schema = AI_SCHEMA, maxTokens = 600, temperature = 0.2 } = {}) {
+    const run = async () => {
+      const eng = ai.engine;
+      if (!eng) throw new Error('No model loaded');
+      const req = { messages, temperature, top_p: 0.9, max_tokens: maxTokens, stream: true, stream_options: { include_usage: true } };
+      if (json) req.response_format = schema ? { type: 'json_object', schema: JSON.stringify(schema) } : { type: 'json_object' };
+      if (/^Qwen3/i.test(ai.modelId || '')) req.extra_body = { enable_thinking: false };
+      aiSet({ status: 'busy' });
+      const t0 = performance.now();
+      let tFirst = null, text = '', usage = null;
+      try {
+        let stream;
+        try { stream = await eng.chat.completions.create(req); }
+        catch (e) { if (!req.response_format) throw e; delete req.response_format; stream = await eng.chat.completions.create(req); }
+        for await (const ch of stream) {
+          const d = ch?.choices?.[0]?.delta?.content;
+          if (d) { if (tFirst == null) tFirst = performance.now(); text += d; onText?.(text); }
+          if (ch?.usage) usage = ch.usage;
+        }
+      } finally { aiSet({ status: ai.engine ? 'ready' : 'idle' }); }
+      const t1 = performance.now();
+      const toks = usage?.completion_tokens;
+      const tps = usage?.extra?.decode_tokens_per_s ?? (toks && tFirst != null && t1 > tFirst ? toks / ((t1 - tFirst) / 1000) : null);
+      return { text, secs: (t1 - t0) / 1000, tps, tokens: toks ?? null, model: ai.modelId };
+    };
+    const p = ai.queue.then(run, run);
+    ai.queue = p.catch(() => {});
+    return p;
+  }
+
+  // Model text → { recommendation, confidence, summary, reasons[], check_next[] } or null
+  function aiParse(text) {
+    let s = String(text || '').replace(/```(?:json)?/gi, '');
+    const a = s.indexOf('{'), b = s.lastIndexOf('}');
+    if (a < 0 || b <= a) return null;
+    try {
+      const o = JSON.parse(s.slice(a, b + 1));
+      const arr = v => (Array.isArray(v) ? v : v ? [v] : []).map(x => String(x)).filter(Boolean);
+      return {
+        recommendation: ['keep', 'review', 'reduce'].includes(String(o.recommendation).toLowerCase()) ? String(o.recommendation).toLowerCase() : 'review',
+        confidence: ['low', 'medium', 'high'].includes(String(o.confidence).toLowerCase()) ? String(o.confidence).toLowerCase() : 'low',
+        summary: String(o.summary || ''), reasons: arr(o.reasons), check_next: arr(o.check_next),
+      };
+    } catch (e) { return null; }
+  }
+  // Numbers the model wrote that are not in the fact sheet (±1% or ±0.05) → list (hallucination check)
+  function aiUnknownNumbers(parsed, facts) {
+    const known = (JSON.stringify(facts).match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+    const text = [parsed.summary, ...parsed.reasons, ...parsed.check_next].join(' ');
+    const seen = new Set();
+    return (text.match(/[-+−]?\d+(?:[.,]\d+)?/g) || []).filter(tok => {
+      const v = Math.abs(Number(tok.replace('−', '-').replace(',', '.')));
+      if (!Number.isFinite(v) || v <= 3 || seen.has(tok)) return false;      // small counts (1–3) are fine
+      seen.add(tok);
+      return !known.some(k => Math.abs(Math.abs(k) - v) <= Math.max(0.051, Math.abs(k) * 0.01));
+    });
+  }
 
   // ─── Button logic ────────────────────────────────────────────────────────────
 
   async function onSeasonalityClick(btn, target) {
+    if (updateGate.blocked) {
+      rmNotice.show({ kind: 'error', title: updateGate.reason === 'offline' ? 'Update check needed' : 'Update required',
+        message: updateGate.reason === 'offline'
+          ? `The script could not check for updates for more than ${UPDATE_OFFLINE_GRACE_DAYS} days (GitHub not reachable). ` +
+            'Check your connection, then use "Check for updates now" in the script menu or reload the page.'
+          : `This version (${installedVersion()}) is below the minimum ${updateGate.min}. ` +
+            'Click "Update now" in the red banner at the top, install the update, then reload the page.' +
+            (updateGate.message ? `\n\n${updateGate.message}` : '') });
+      return;
+    }
     setLoading(btn, true);
     const progress = createProgress(btn);
 
     try {
-      const { activeOD, filters, cacheKey } = buildCacheKey();
+      const { activeOD, filters, baseKey, cacheKey } = buildCacheKey();
       const posList = String(filters.POS ?? '').split(',').map(s => s.trim()).filter(Boolean);
       if (posList.length !== 1) {
         rmNotice.show({ kind: 'warn', title: 'Select one POS',
@@ -5861,26 +8810,42 @@ function renderTriage() {
 
       progress.phase('preparing data');
 
+      
       let sql = `
-        SELECT  a.[Departure Date],
-                a.[Final Alpha Influenced],
-                a.[Final Lambda Influenced],
-                CASE WHEN a.[Final Alpha Seasonal] = 0 THEN a.[Alpha] ELSE a.[Final Alpha Seasonal] END AS [Final Alpha Seasonal],
-                CASE WHEN a.[Final Lambda Seasonal] = 0 THEN a.[Lambda] ELSE a.[Final Lambda Seasonal] END AS [Final Lambda Seasonal],
-                a.[Departure Time],
-                a.dcp as DCP,
-                b.[DyPr Start],
-                b.[DyPr End],
-                b.[Length (days)]
-        FROM CSV(?, {headers:true}) AS a
-        JOIN ? AS b ON a.dcp = b.DCP
+          SELECT  a.[Departure Date],
+                  a.[Final Alpha Influenced],
+                  a.[Final Lambda Influenced],
+                  CASE WHEN a.[Final Alpha Seasonal] = 0 THEN a.[Alpha] ELSE a.[Final Alpha Seasonal] END AS [Final Alpha Seasonal],
+                  CASE WHEN a.[Final Lambda Seasonal] = 0 THEN a.[Lambda] ELSE a.[Final Lambda Seasonal] END AS [Final Lambda Seasonal],
+                  a.[Departure Time],
+                  a.dcp as DCP,
+                  b.[DyPr Start],
+                  b.[DyPr End],
+                  b.[Length (days)]
+          FROM CSV(?, {headers:true}) AS a
+          JOIN ? AS b ON a.dcp = b.DCP
+          WHERE -- to solve a bug where sometimes the PROS data comes as zeros
+              (CASE WHEN a.[Final Alpha Seasonal] = 0 THEN a.[Alpha] ELSE a.[Final Alpha Seasonal] END) > 0
+              AND
+              (CASE WHEN a.[Final Lambda Seasonal] = 0 THEN a.[Lambda] ELSE a.[Final Lambda Seasonal] END) > 0
       `;
+
       // Shared WHERE: the demand-curve query uses exactly the same filters
-      let where = ` WHERE a.[Passenger Type] = 'I' AND a.[Compartment] = 'Y'`;
+      let where = ` a.[Passenger Type] = 'I' AND a.[Compartment] = 'Y'`;
 
       const markets = filters["POS"].split(",").map(s => s.trim()).filter(Boolean);
       if (markets.length > 0) {
         where += ` AND ( ${markets.map(m => `a.POS = '${m.replace(/'/g, "''")}'`).join(" OR ")} )`;
+      }
+
+      // Day of week first, so the automatic Path choice below sees every other filter
+      if ("DOW" in filters) {
+        const dayOfWeekMap = {Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6};
+        const days = filters["DOW"].split(",").map(s => s.trim()).filter(Boolean)
+          .map(day => dayOfWeekMap[day] !== undefined ? dayOfWeekMap[day] : null).filter(day => day !== null);
+        if (days.length > 0) {
+          where += ` AND ( ${days.map(d => `a.[Day of Week] = ${d}`).join(" OR ")} )`;
+        }
       }
 
       // Path actually used (recorded in the result so the user can see it)
@@ -5896,7 +8861,8 @@ function renderTriage() {
       } else {
         try {
           const pathRanking = await alasql.promise(
-            `SELECT [Path], COUNT(*) as n FROM CSV(?, {headers:true}) GROUP BY [Path] ORDER BY n DESC LIMIT 1`,
+            // Same filters as the main query (POS, passenger type, compartment, day of week)
+            `SELECT a.[Path] AS [Path], COUNT(*) AS n FROM CSV(?, {headers:true}) AS a WHERE ${where} GROUP BY a.[Path] ORDER BY n DESC LIMIT 1`,
             [csvString]
           );
           if (pathRanking && pathRanking.length > 0 && pathRanking[0]['Path']) {
@@ -5911,16 +8877,7 @@ function renderTriage() {
         }
       }
 
-      if ("DOW" in filters) {
-        const dayOfWeekMap = {Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6};
-        const days = filters["DOW"].split(",").map(s => s.trim()).filter(Boolean)
-          .map(day => dayOfWeekMap[day] !== undefined ? dayOfWeekMap[day] : null).filter(day => day !== null);
-        if (days.length > 0) {
-          where += ` AND ( ${days.map(d => `a.[Day of Week] = ${d}`).join(" OR ")} )`;
-        }
-      }
-
-      sql += where;
+      sql += " AND " + where;
       const rawRows = await alasql.promise(sql, [csvString, DCP_DATA]);
       console.log(`[RM AI] ${rawRows.length} rows loaded into alasql table`);
 
@@ -5943,7 +8900,7 @@ function renderTriage() {
                   a.[Final Efficient Lambda Influenced] AS eli,
                   a.[Price] AS price
           FROM CSV(?, {headers:true}) AS a
-          ${where}
+          WHERE ${where}
         `, [csvString]);
         let priceMin = Infinity, priceMax = -Infinity;
         const priceFreq=new Map(), rows = [];
@@ -5986,9 +8943,10 @@ function renderTriage() {
         date_col: "Departure Date",
         dcp_col: "DCP",
         forecast_flag_col: "is_forecast",
-        max_dcp: 13,
+        max_dcp: 16,
         damp_factor: "auto",
         bypass_dampener: false,
+        ...(engineHasStlSettings() ? stlSettings() : {}),   // seasonal_deg / stl_extend / seasonal_method (yearly stages)
         lambda_col: "Final Lambda Seasonal",              
         influenced_lambda_col: "Final Lambda Influenced"  
       };
@@ -6000,14 +8958,8 @@ function renderTriage() {
       progress.status('alpha', 'starting');
       progress.status('lambda', 'starting');
 
-      const alphaJob = runLocalJob(
-        { ...commonPayload, value_col: "Final Alpha Seasonal", influenced_col: "Final Alpha Influenced" },
-        jobOpts('alpha')
-      );
-      const lambdaJob = runLocalJob(
-        { ...commonPayload, value_col: "Final Lambda Seasonal", influenced_col: "Final Lambda Influenced" },
-        jobOpts('lambda')
-      );
+      const alphaJob = runLocalJob({ ...commonPayload, ...ENGINE_VALUE_COLS.alpha }, jobOpts('alpha'));
+      const lambdaJob = runLocalJob({ ...commonPayload, ...ENGINE_VALUE_COLS.lambda }, jobOpts('lambda'));
 
       // One type failing must not throw away the other
       const [alphaR, lambdaR] = await Promise.allSettled([alphaJob, lambdaJob]);
@@ -6024,7 +8976,11 @@ function renderTriage() {
         throw new Error(`Alpha: ${errors.alpha} · Lambda: ${errors.lambda}`);
       }
 
-      const analysis = { alpha, lambda, meta, errors, demand };
+      // engineInput: the same rows and settings, so the modal can run the engine again on a subset
+      // (Highlight weekday → that weekday's own trend). Stored with the cached result.
+      const { rows: _rows, ...enginePayload } = commonPayload;
+      const engineInput = { rows: rawRows, payload: enginePayload };
+      const analysis = { alpha, lambda, meta, errors, demand, engineInput, cacheBase: baseKey };   // cacheBase: ⟳ Recalculate caches under it
       console.log("[RM AI] STL/YoY result:", analysis);
       unsafeWindow.proshack.lastStlYoy = analysis;
 
@@ -6032,6 +8988,8 @@ function renderTriage() {
       // Results without demand data are not cached either, so the next click retries the query
       if (!Object.keys(errors).length && demand && demand.rows.length) await setCached(cacheKey, analysis);
       showStlModal(analysis, { fromCache: false });
+      // Unified download → Parquet in SharePoint (background, only if today's file for this OD is not there yet)
+      saveDownloadToSharePoint(csvString, origin, destination);
 
     } catch (err) {
       console.error('[RM AI] Seasonality Validation failed', err);
@@ -6048,7 +9006,7 @@ function renderTriage() {
   // to the page on load, and above 64 MiB injection fails for EVERY script.
   const CACHE_DB      = 'rm-ai-stl-cache';
   const CACHE_STORE   = 'results';
-  const CACHE_VERSION = 'v14-local';    // bump after backend / result-format changes
+  const CACHE_VERSION = 'v16-local';   // v15: results carry engineInput (raw rows) for per-weekday runs    // bump after backend / result-format changes
   const cachedKeys    = new Set();     // in-memory index → synchronous badge checks
   let indexDay = null;
 
@@ -6164,7 +9122,8 @@ function renderTriage() {
     if ('POS'  in filters) subkey += filters['POS']  + '_';
     if ('PATH' in filters) subkey += filters['PATH'] + '_';
     if ('DOW'  in filters) subkey += filters['DOW']  + '_';
-    return { activeOD, filters, cacheKey: `${activeOD}_${subkey}` };
+    const baseKey = `${activeOD}_${subkey}`;
+    return { activeOD, filters, baseKey, cacheKey: baseKey + stlSuffix(stlSettings()) };
   }
 
   const BTN_LABEL = 'AI Seasonality Validation';
@@ -6179,6 +9138,175 @@ function renderTriage() {
     if (badge) badge.style.display = hit ? 'inline-flex' : 'none';
     btn.title = hit ? 'Result cached for today – opens instantly' : 'Runs the analysis (≈ a few minutes)';
   }
+
+  // ─── Update check ───────────────────────────────────────────────────────────
+  // On page load (at most every UPDATE_CHECK_EVERY_MS) the script reads engine/version.json:
+  //   { "latest": "x.y.z", "min": "x.y.z", "message": "…" }      (min and message optional)
+  // If that file is missing (404) or has no "latest", the @version of the published script is read instead (no min then).
+  //   newer version                     → blue banner with "Update now" (× = remind in 8 h)
+  //   installed < min                   → red banner, AI button disabled; only when the published version itself
+  //                                       reaches min (a min above the published version is never enforced: no lockout)
+  //   no successful check for UPDATE_OFFLINE_GRACE_DAYS → red banner, AI button disabled until a check succeeds
+  // Network errors keep the last saved answer.
+  const UPDATE_SCRIPT_URL = 'https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/historical_forecaster.user.js';
+  const UPDATE_VERSION_URL = 'https://raw.githubusercontent.com/gmartins-tp/scripts/refs/heads/main/engine/version.json';
+  const UPDATE_CHECK_EVERY_MS = 30 * 60 * 1000;      // 30 min
+  const UPDATE_SNOOZE_MS = 8 * 60 * 60 * 1000;       // × on the banner hides that version for 8 h
+  const UPDATE_OFFLINE_GRACE_DAYS = 7;               // 0 = never block because GitHub cannot be reached
+  const UPDATE_STATE_KEY = 'hf_update_state';        // { checkedAt, okAt, firstTryAt, remote, min, message, dismissed, dismissedAt }
+  const updateGate = { blocked: false, reason: '', min: null, remote: null, message: '', okAt: null };
+  // Version text → 'x.y.z' ('v1.2', ' 1.2 ' → '1.2'); '' when it has no number
+  const verNorm = v => String(v ?? '').trim().replace(/^v/i, '').replace(/[^0-9.].*$/, '').replace(/\.+$/, '');
+  // a > b → 1, a < b → -1, equal → 0 (dotted numbers; leading 'v', spaces and any suffix like '-local' ignored)
+  function verCmp(a, b) {
+    const p = v => verNorm(v).split('.').map(n => parseInt(n, 10) || 0);
+    const x = p(a), y = p(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0) ? 1 : -1;
+    }
+    return 0;
+  }
+  function installedVersion() {
+    try { if (GM_info?.script?.version) return String(GM_info.script.version); } catch (e) { /* no GM_info */ }
+    return UI_VERSION.replace(/-.*$/, '');
+  }
+  const readUpdateState = () => {
+    try { const v = GM_getValue(UPDATE_STATE_KEY, null); return (typeof v === 'string' ? JSON.parse(v) : v) || {}; }
+    catch (e) { return {}; }
+  };
+  const writeUpdateState = s => { try { GM_setValue(UPDATE_STATE_KEY, JSON.stringify(s)); } catch (e) { /* not saved */ } };
+  function gmText(url) {
+    return new Promise(resolve => {
+      GM_xmlhttpRequest({
+        method: 'GET', url: `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`, timeout: 15000, anonymous: true,
+        headers: { 'Cache-Control': 'no-cache' },
+        onload: r => resolve({ status: r.status, text: r.responseText || '' }),
+        onerror: () => resolve({ status: 0, text: '' }),
+        ontimeout: () => resolve({ status: 0, text: '' }),
+      });
+    });
+  }
+  const isOk = r => r.status >= 200 && r.status < 300;
+  // Fallback: @version from the header of the published script (downloads the whole file)
+  async function publishedScriptVersion() {
+    const r = await gmText(UPDATE_SCRIPT_URL);
+    if (!isOk(r)) return { status: r.status, version: null };
+    return { status: r.status, version: verNorm((r.text.match(/^\/\/\s*@version\s+(\S+)/m) || [])[1]) || null };
+  }
+  const fmtDay = ms => new Date(ms).toLocaleDateString('en-CA');
+  function showUpdateBanner({ cur, remote, min, message, mode, since }) {   // mode: 'newer' | 'min' | 'offline'
+    document.getElementById('rm-ai-update-bar')?.remove();
+    const blocking = mode !== 'newer';
+    const bar = document.createElement('div');
+    bar.id = 'rm-ai-update-bar';
+    bar.setAttribute('role', 'alert');
+    bar.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(760px,94vw);' +
+      `padding:8px 10px 8px 14px;border-radius:6px;background:${blocking ? '#b91c1c' : '#1a73e8'};color:#fff;` +
+      'font:13px/1.4 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;display:flex;gap:12px;align-items:center;' +
+      'box-shadow:0 6px 20px rgba(0,0,0,.25)';
+    const txt = document.createElement('span');
+    txt.textContent =
+      mode === 'min' ? `Historical Forecast AI ${cur} is no longer supported (minimum ${min}). Update to ${remote} or newer; the AI button is disabled until then.`
+      : mode === 'offline' ? `Historical Forecast AI could not check for updates since ${fmtDay(since)} (GitHub not reachable). ` +
+                             'The AI button is disabled until a check succeeds: check your connection, then use "Check for updates now" in the script menu or reload.'
+      : `Historical Forecast AI ${remote} is available (you have ${cur}).`;
+    if (message && mode !== 'offline') { txt.appendChild(document.createElement('br')); txt.appendChild(document.createTextNode(message)); }
+    bar.appendChild(txt);
+    if (mode !== 'offline') {
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.textContent = 'Update now';
+      go.style.cssText = 'flex:none;padding:4px 12px;border:0;border-radius:4px;background:#fff;color:#0f172a;font-weight:600;cursor:pointer';
+      go.addEventListener('click', () => {
+        window.open(UPDATE_SCRIPT_URL, '_blank');          // the script manager shows its install / update page
+        txt.textContent = 'After installing the update, reload this page (F5).';
+      });
+      bar.appendChild(go);
+    }
+    if (!blocking) {
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.textContent = '×';
+      x.title = 'Remind me later';
+      x.style.cssText = 'flex:none;padding:0 6px;border:0;background:none;color:#fff;font-size:20px;line-height:1;cursor:pointer';
+      x.addEventListener('click', () => {
+        writeUpdateState({ ...readUpdateState(), dismissed: remote, dismissedAt: Date.now() });
+        bar.remove();
+      });
+      bar.appendChild(x);
+    }
+    (document.body || document.documentElement).appendChild(bar);
+  }
+  // force: ignore the 30-min throttle and the snooze (menu command); returns a short status text
+  async function checkForUpdate(force = false) {
+    const cur = installedVersion();
+    const now = Date.now();
+    let s = readUpdateState();
+    // A time in the future (clock moved back) counts as "never"
+    const past = v => (Number.isFinite(v) && v <= now ? v : null);
+    s = { ...s, checkedAt: past(s.checkedAt), okAt: past(s.okAt), dismissedAt: past(s.dismissedAt), firstTryAt: past(s.firstTryAt) ?? now };
+    if (force || !s.checkedAt || now - s.checkedAt > UPDATE_CHECK_EVERY_MS) {
+      const next = { ...s, checkedAt: now };
+      let ok = false, reached = false;
+      const vj = await gmText(UPDATE_VERSION_URL);
+      reached = vj.status > 0;
+      let latest = null, fromJson = false;
+      if (isOk(vj)) {
+        try {
+          const j = JSON.parse(vj.text);
+          latest = verNorm(j.latest) || null;
+          next.min = verNorm(j.min) || null;
+          next.message = j.message ? String(j.message) : '';
+          fromJson = true;
+        } catch (e) { console.warn('[RM AI] version.json is not valid JSON; the previous answer is kept'); }
+      } else if (vj.status === 404) { next.min = null; next.message = ''; }          // no file → no minimum
+      if (fromJson || vj.status === 404) {
+        if (!latest) {                                                               // no "latest" → read the script header
+          const sv = await publishedScriptVersion();
+          reached = reached || sv.status > 0;
+          latest = sv.version;
+        }
+        if (latest) { next.remote = latest; ok = true; }
+      }
+      if (ok) next.okAt = now;
+      if (!reached) next.checkedAt = s.checkedAt || 0;                                // offline: retry on the next load
+      writeUpdateState(next);
+      s = next;
+    }
+    // ── decide ──
+    const minApplies = !!(s.min && verCmp(cur, s.min) < 0);
+    const canReachMin = !!(s.min && s.remote && verCmp(s.remote, s.min) >= 0);
+    if (minApplies && !canReachMin) {
+      console.warn(`[RM AI] version.json min ${s.min} is above the published version ${s.remote || '?'}: not enforced (publish the script first).`);
+    }
+    const graceMs = UPDATE_OFFLINE_GRACE_DAYS * 86400000;
+    const since = s.okAt || s.firstTryAt;                                            // last successful check, else first attempt
+    const offline = graceMs > 0 && now - since > graceMs;
+    Object.assign(updateGate, { remote: s.remote || null, min: s.min || null, message: s.message || '', okAt: s.okAt || null });
+    updateGate.blocked = (minApplies && canReachMin) || offline;
+    updateGate.reason = minApplies && canReachMin ? 'min' : offline ? 'offline' : '';
+    if (updateGate.reason === 'min') {
+      showUpdateBanner({ cur, remote: s.remote, min: s.min, message: s.message, mode: 'min' });
+      return `Version ${cur} is below the minimum ${s.min}.`;
+    }
+    if (updateGate.reason === 'offline') {
+      showUpdateBanner({ cur, mode: 'offline', since });
+      return `No successful update check since ${fmtDay(since)}.`;
+    }
+    document.getElementById('rm-ai-update-bar')?.remove();
+    if (s.remote && verCmp(s.remote, cur) > 0) {
+      const snoozed = !force && s.dismissed === s.remote && s.dismissedAt && now - s.dismissedAt < UPDATE_SNOOZE_MS;
+      if (!snoozed) showUpdateBanner({ cur, remote: s.remote, message: s.message, mode: 'newer' });
+      return `Version ${s.remote} is available (you have ${cur}).`;
+    }
+    return s.remote ? `Up to date (${cur}).` : `Could not read the published version (you have ${cur}).`;
+  }
+  try {
+    GM_registerMenuCommand('Check for updates now', async () => {
+      const msg = await checkForUpdate(true);
+      spToast(msg, updateGate.blocked ? 'error' : 'info', 8000);
+    });
+  } catch { /* menu not available */ }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -6328,6 +9456,7 @@ function renderTriage() {
 
   function removeInjectedUi() {
     document.querySelectorAll('.rm-ai-btn-container').forEach(el => el.remove());
+    disposeActiveModal?.();
     document.querySelectorAll('.stl-modal-overlay').forEach(el => el.remove());
     document.querySelectorAll('.rm-ai-notice-backdrop').forEach(el => el.remove());
     document.querySelectorAll(`[${INJECTED_ATTR}]`).forEach(el => el.removeAttribute(INJECTED_ATTR));
@@ -6439,6 +9568,7 @@ function renderTriage() {
   }
 
   function init() {
+    checkForUpdate().catch(e => console.warn('[RM AI] update check failed', e));
     installHistoryListeners();
     lastUrl = '';
     handleRouteChange(true);
