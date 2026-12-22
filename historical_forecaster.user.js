@@ -430,7 +430,7 @@
   // (same number of observations per window as the all-days lines: 8 days → 8 weeks, 4 days → 4 weeks)
   const WEEKDAY_WINDOW_SCALE = 7;
 
-  const ENABLE_DEMAND_POPUP = true;   // true = click a Time Series day to open the demand curves popup
+  const ENABLE_DEMAND_POPUP = false;   // true = click a Time Series day to open the demand curves popup
   const WCLU_MIN_DAYS = 2;                               // week clusters: min observed days in a cell (calendar week)
   const WCLU_MIN_DAYS_POOLED = 3;                        // week clusters: min observed days in a cell (week of year)
   const FUZZY_BAND_MIN = 0.15;                           // fuzzy cells: groups below this share are not drawn
