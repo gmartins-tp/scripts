@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.45.1
+// @version      0.45.2
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -9123,7 +9123,7 @@ function renderTriage() {
   // The export code is in rm-parquet-sp.js (github.com/gmartins-tp/scripts, folder engine/), loaded by @require; it defines
   // RMParquetSP. Settings stay here. After each run that downloads data (not cache hits), the unified CSV is saved as Parquet
   // to PARQUET_SP_CONFIG.folder as {origin}_{destination}_{download date}.parquet, only if not there yet. Never blocks the analysis.
-  const RM_PARQUET_SERIES = '1.0';           // accepted rm-parquet-sp.js versions: 1.0.x
+  const RM_PARQUET_SERIES = '1.1';           // accepted rm-parquet-sp.js versions: 1.0.x
   const PARQUET_SP_CONFIG = Object.freeze({
     enabled: true,
     siteUrl: 'https://tapnet.sharepoint.com/sites/GR',
