@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.44.3
+// @version      0.44.5
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,15 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.44.5 (Local)
+//  - Renamed in the UI: STL · line 1 → STL · adaptive season, STL · line 0 (flat) → STL · stable season,
+//    End extension → End correction. Labels only: settings, engine payload and cache keys are unchanged.
+//
+// 0.44.4 (Local)
+//  - Compare methods: a tick per method ("Use in comparison") to leave out a method that is clearly wrong. Excluded
+//    methods are not in the band, the median or the agreement score; the chip says how many were excluded.
+//    Kept when switching method in the box; reset when a new result is opened (wrong for one market ≠ wrong for all).
+//
 // 0.44.3 (Local)
 //  - Decomposition box: choosing a method or End extension that is already cached shows it at once (no "Open cached"
 //    button). The button only appears as "Run" when the choice has not been run yet. The box stays open after the
@@ -393,7 +402,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.44.3-local';
+  const UI_VERSION = '0.44.5-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1828,6 +1837,14 @@ function monthStartWeeks(isoYear) {
         .stl-model__status--bad { color: #b3261e; }
         .stl-model__head--sub { margin-top: 6px; border-top: 1px solid #f1f5f9; padding-top: 8px; }
         .stl-model__cmprun { padding: 2px 12px 6px 33px; }
+        .stl-model__cmplist { padding: 0 12px 4px 33px; }
+        .stl-model__cmplist-h { font-size: 10px; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: .4px; margin: 2px 0 2px; }
+        .stl-control .stl-model__cmpm { display: flex; align-items: center; gap: 6px; padding: 2px 0; cursor: pointer;
+          font-size: 12px; font-weight: 400; color: #334155; text-transform: none; letter-spacing: 0; }
+        .stl-model__cmpm input { margin: 0; }
+        .stl-model__cmpname { flex: 1; }
+        .stl-control .stl-model__cmpm--off { color: #94a3b8; cursor: default; }
+        .stl-model__tag--ex { background: #fee2e2; color: #991b1b; }
         .stl-control .stl-model__cmprun .stl-model__act { font-weight: 500; font-size: 12px; text-align: left; white-space: normal; }
         .stl-agree {
           display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; padding: 1px 4px 1px 8px; border-radius: 3px;
@@ -2831,8 +2848,8 @@ function monthStartWeeks(isoYear) {
     // Every setting has its own cache entry; the box shows which ones are cached.
     const resultStl = normStl(analysisJson?.engineInput?.payload || STL_DEFAULT);
     const STL_OPTIONS = [
-      { v: '1',   name: 'STL · line 1', note: 'Default. The yearly pattern can drift from year to year.' },
-      { v: '0',   name: 'STL · line 0 (flat)', note: 'Weighted average of the years; recent changes go to the trend.' },
+      { v: '1',   name: 'STL · adaptive season', note: 'Default. The yearly pattern can drift from year to year.' },
+      { v: '0',   name: 'STL · stable season', note: 'Weighted average of the years; recent changes go to the trend.' },
       { v: 'str', name: 'STR (AutoSTR)', note: 'Trend and pattern fitted together by regression; smoothness chosen by cross-validation. Slower.' },
     ];
     // ⓘ texts for the decomposition box (STL runs on the two yearly stages: daily period 365, weekly period 52)
@@ -2843,7 +2860,7 @@ function monthStartWeeks(isoYear) {
       `<span class="stl-info__h">→ Use it when</span><ul>${use.map(x => `<li>${x}</li>`).join('')}</ul>`;
     // Written for readers without a statistics background: no jargon, everyday examples.
     const STL_INFO = {
-      '1': infoBlock('STL · line 1 (default)',
+      '1': infoBlock('STL · adaptive season (default)',
         'The tool splits each history into three parts: the <b>trend</b> (is demand growing or falling overall?), ' +
         'the <b>yearly pattern</b> (the usual ups and downs: summer peak, quiet winter) and the <b>leftovers</b> ' +
         '(anything the first two don’t explain). With this option the yearly pattern is <b>allowed to change a little each year</b>, ' +
@@ -2854,11 +2871,11 @@ function monthStartWeeks(isoYear) {
         ['With only 2–3 years of history it can “learn” a one-off event (a strike, a disruption, a big event) as if it ' +
            'happens every year.',
          'Part of a real rise or drop in demand can be mistaken for a change in the season.',
-         'The trend over the last few weeks is the least certain part (see End extension).'],
+         'The trend over the last few weeks is the least certain part (see End correction).'],
         ['There are 3 or more years of history.',
          'You believe the shape of the year is really changing.',
          'You just want a good first look. That is why it is the default.']),
-      '0': infoBlock('STL · line 0 (flat)',
+      '0': infoBlock('STL · stable season',
         'Same idea: trend, yearly pattern and leftovers. But here the yearly pattern is <b>an average of the past years</b>, ' +
         'so it stays <b>steady</b>. Anything that is different this year shows up in the <b>trend</b> (if it lasts) ' +
         'or in the <b>leftovers</b> (if it was a one-off).',
@@ -2867,25 +2884,25 @@ function monthStartWeeks(isoYear) {
          'A real rise or drop in demand shows clearly in the trend, which makes it easier to judge whether an influence ' +
            'follows a real change.'],
         ['If the season really is changing, it is slow to notice; the change shows up as leftovers that repeat every year.',
-         'Leftovers are bigger than with line 1.',
+         'Leftovers are bigger than with adaptive season.',
          'Can play down recent changes in the season.'],
         ['History is short (2–3 years) or the numbers are small and jumpy.',
          'The route has the same seasonal shape every year.',
-         'To double-check line 1: if both look alike, you can trust the yearly pattern; if they look very different, ' +
+         'To double-check adaptive season: if both look alike, you can trust the yearly pattern; if they look very different, ' +
            'the season is changing or one-off events are distorting it.']),
       'str': infoBlock('STR (AutoSTR)',
         'A <b>different method</b> for the same split into trend, yearly pattern and leftovers. ' +
-        'Instead of you choosing how flexible the pattern is (line 1 or line 0), it <b>tests several options on the history ' +
+        'Instead of you choosing how flexible the pattern is (adaptive or stable season), it <b>tests several options on the history ' +
         'and picks the one that predicts best</b>. Trend and pattern are worked out together in one go.',
         ['No choice to make: the data decides how much the trend and the season may change.',
          'Trend and season are worked out at the same time, so they are less likely to “steal” movement from each other.',
-         'Already handles the start and end of the history well, so End extension is not needed.',
+         'Already handles the start and end of the history well, so End correction is not needed.',
          'A second, independent opinion to compare with STL.'],
         ['Much slower than STL.',
          'With short or very jumpy history its automatic choice can be poor: a trend that is too stiff or too wobbly.',
          'If it fails on a series, that series falls back to STL, so one result can mix both methods.',
          'Harder to explain to others than STL.'],
-        ['Line 1 and line 0 give very different pictures and you don’t know which to trust.',
+        ['Adaptive season and stable season give very different pictures and you don’t know which to trust.',
          'You want a second opinion on an important market and don’t mind waiting.']),
       cmp: '<span class="stl-info__t">Compare methods</span>' +
         '<p>Draws <b>all five ways of splitting the history</b> together on the Time Series chart: a <b>green shaded area</b> ' +
@@ -2898,8 +2915,10 @@ function monthStartWeeks(isoYear) {
         '<span class="stl-info__h">How</span><ul>' +
         '<li>Uses the methods already run today. <b>Run missing</b> runs the rest, one after the other (a few minutes each, STR longer). ' +
         'You can keep working meanwhile.</li>' +
-        `<li>Needs at least ${AGREE_MIN_METHODS} of the 5 methods.</li></ul>`,
-      ext: infoBlock('End extension (STL only)',
+        `<li>Needs at least ${AGREE_MIN_METHODS} of the 5 methods.</li>` +
+        '<li>If one method is clearly wrong for this market, untick it under <b>Use in comparison</b>: it is left out of the ' +
+        'shaded area, the dotted line and the label.</li></ul>',
+      ext: infoBlock('End correction (STL only)',
         'The most recent weeks are the hardest part to read: there is history before them but nothing after them yet. ' +
         'This option <b>adds a short, careful estimate of what comes next</b> (and of what came before the start), ' +
         'runs the split, and then <b>throws the estimate away</b>. It only helps the edges of the history look right.',
@@ -2949,7 +2968,7 @@ function monthStartWeeks(isoYear) {
       });
       return w;
     }
-    const stlShort = o => (o.seasonal_method === 'str' ? 'STR' : `STL · line ${o.seasonal_deg}${o.stl_extend ? ' + ext' : ''}`);
+    const stlShort = o => (o.seasonal_method === 'str' ? 'STR' : `STL · ${o.seasonal_deg === 0 ? 'stable' : 'adaptive'} season${o.stl_extend ? ' + end correction' : ''}`);
     let recalcBusy = false;
     let modelFailed = false;
     let modelSync = () => {};
@@ -2993,9 +3012,9 @@ function monthStartWeeks(isoYear) {
       const ext = mk('input');
       ext.type = 'checkbox';
       ext.checked = resultStl.stl_extend;
-      const extTxt = mk('span', null, 'End extension (STL only)');
+      const extTxt = mk('span', null, 'End correction (STL only)');
       extTxt.style.flex = '1';
-      extLab.append(ext, extTxt, modelInfo('ext', 'About End extension'));
+      extLab.append(ext, extTxt, modelInfo('ext', 'About End correction'));
       ext.addEventListener('change', () => onChoice());
       pop.appendChild(extLab);
       // Compare methods: band of all settings on the Time Series chart
@@ -3009,11 +3028,30 @@ function monthStartWeeks(isoYear) {
       cmpTxt.append(mk('span', null, 'Show all methods on the Time Series chart'), cmpNote);
       cmpLab.append(cmpChk, cmpTxt, modelInfo('cmp', 'About Compare methods'));
       cmpChk.addEventListener('change', () => { setCompare(cmpChk.checked); modelSync(); });
+      // One tick per method: leave a clearly wrong method out of the band and the score
+      const cmpList = mk('div', 'stl-model__cmplist');
+      cmpList.appendChild(mk('div', 'stl-model__cmplist-h', 'Use in comparison'));
+      const cmpRows = CMP_METHODS.map(m => {
+        const row = mk('label', 'stl-model__cmpm');
+        const c = mk('input');
+        c.type = 'checkbox';
+        const tag = mk('span', 'stl-model__tag');
+        row.append(c, mk('span', 'stl-model__cmpname', stlShort(m)), tag);
+        c.addEventListener('change', () => {
+          const suf = stlSuffix(m);
+          if (c.checked) cmpExcluded.delete(suf); else cmpExcluded.add(suf);
+          agreeMemo.clear();
+          if (cmpOn) renderTs();
+          modelSync();
+        });
+        cmpList.appendChild(row);
+        return { m, row, c, tag };
+      });
       const cmpRunRow = mk('div', 'stl-model__cmprun');
       const cmpRun = mk('button', 'stl-model__act');
       cmpRun.type = 'button';
       cmpRunRow.appendChild(cmpRun);
-      pop.append(cmpHead, cmpLab, cmpRunRow);
+      pop.append(cmpHead, cmpLab, cmpList, cmpRunRow);
       const foot = mk('div', 'stl-model__foot');
       const act = mk('button', 'stl-model__act');
       act.type = 'button';
@@ -3049,14 +3087,27 @@ function monthStartWeeks(isoYear) {
         act.title = !same && !hit && blocker ? blocker : '';
         act.classList.toggle('stl-model__act--go', !act.disabled);
         const ready = cmpReady(), missing = cmpMissing();
-        cmpNote.textContent = `${ready.length} of ${CMP_METHODS.length} ready: ${ready.map(stlShort).join(', ') || 'none'}` +
-          (strBlock && !ready.some(s => s.seasonal_method === 'str') ? ' · STR unavailable' : '');
         cmpRun.textContent = recalcBusy ? 'Running…' : missing.length
           ? `⟳ Run missing (${missing.length}: ${missing.map(stlShort).join(', ')})` : 'All methods ready';
         cmpRun.disabled = recalcBusy || !missing.length || !!blocker;
         cmpRun.title = missing.length && blocker ? blocker : 'Runs each missing method one after the other (Alpha + Lambda each); a few minutes per method, STR longer';
         cmpRun.classList.toggle('stl-model__act--go', !cmpRun.disabled);
         cmpChk.disabled = !!blocker && ready.length < 2;
+        cmpList.style.display = cmpOn ? '' : 'none';
+        cmpRows.forEach(({ m, row, c, tag }) => {
+          const have = ready.some(r => stlSuffix(r) === stlSuffix(m));
+          const ex = cmpExcluded.has(stlSuffix(m));
+          c.disabled = !have;
+          c.checked = have && !ex;
+          row.classList.toggle('stl-model__cmpm--off', !have);
+          tag.textContent = !have ? '— not run' : ex ? 'excluded' : cmpInUse(m) ? 'in use' : '✓ cached';
+          tag.className = 'stl-model__tag' + (!have ? '' : ex ? ' stl-model__tag--ex' : cmpInUse(m) ? ' stl-model__tag--use' : ' stl-model__tag--ok');
+        });
+        const used = ready.filter(r => !cmpExcluded.has(stlSuffix(r))).length;
+        cmpNote.textContent = `${used} of ${CMP_METHODS.length} in use` +
+          (cmpExcluded.size ? ` · ${cmpExcluded.size} excluded` : '') +
+          (used < AGREE_MIN_METHODS ? ` · needs ${AGREE_MIN_METHODS}` : '') +
+          (strBlock && !ready.some(r => r.seasonal_method === 'str') ? ' · STR unavailable' : '');
         dot.className = 'stl-model__dot' + (recalcBusy ? ' stl-model__dot--busy' : modelFailed ? ' stl-model__dot--bad' : '');
         btn.title = `Decomposition: ${stlLabel(resultStl)}${recalcBusy ? ' · running…' : modelFailed ? ' · last run failed' : ''}`;
       };
@@ -3126,7 +3177,7 @@ function monthStartWeeks(isoYear) {
       return next;
     }
     // Selection to carry over when the viewer reopens with another decomposition
-    const currentView = () => ({ type: analysisType, dcp: elDcp.value, dep: elDep.value, expand: expandMode, modelOpen: modelIsOpen() });
+    const currentView = () => ({ type: analysisType, dcp: elDcp.value, dep: elDep.value, expand: expandMode, modelOpen: modelIsOpen(), cmpExcluded: [...cmpExcluded] });
     // cacheOnly: open the cached result, never start a run (used when a choice is clicked)
     async function recalcStl(settings, status, { cacheOnly = false } = {}) {
       if (recalcBusy) return;
@@ -3168,6 +3219,7 @@ function monthStartWeeks(isoYear) {
     const CMP_METHODS = [['1', false], ['1', true], ['0', false], ['0', true], ['str', false]].map(([v, e]) => stlFromSel(v, e));
     let cmpOn = tsOpts.compareMethods === true;
     const cmpData = new Map();   // stlSuffix → { alpha, lambda } / { by_dcp } (no raw rows, to save memory)
+    const cmpExcluded = new Set(Array.isArray(opts.view?.cmpExcluded) ? opts.view.cmpExcluded : []);   // stlSuffix left out by the user
     let cmpLoading = null, cmpLoaded = false;
     const agreeMemo = new Map();
     const slimResult = a => (a ? { alpha: a.alpha, lambda: a.lambda, by_dcp: a.by_dcp } : null);
@@ -3199,6 +3251,7 @@ function monthStartWeeks(isoYear) {
     function methodTrends(type, dcp, dep) {
       const out = [];
       CMP_METHODS.forEach(s => {
+        if (cmpExcluded.has(stlSuffix(s))) return;
         const a = cmpData.get(stlSuffix(s));
         if (!a) return;
         const d = byDcpOf(a, type || 'lambda')[`dcp${dcp}_${dep}`];
@@ -3243,7 +3296,7 @@ function monthStartWeeks(isoYear) {
     }
     // Agreement score for one series: P75 over the last AGREE_WINDOW_DAYS of (highest − lowest trend) ÷ scale
     function agreementFor(type, dcp, dep) {
-      const mk2 = `${type}|${dcp}|${dep}|${cmpData.size}`;
+      const mk2 = `${type}|${dcp}|${dep}|${cmpData.size}|${[...cmpExcluded].sort().join(',')}`;
       if (agreeMemo.has(mk2)) return agreeMemo.get(mk2);
       const res = (() => {
         const list = methodTrends(type, dcp, dep);
@@ -3302,7 +3355,7 @@ function monthStartWeeks(isoYear) {
       if (a.level === 'na') {
         elAgree.classList.add('stl-agree--na');
         txt.textContent = a.n < AGREE_MIN_METHODS
-          ? `Compare methods: ${a.n} of ${total} ready (needs ${AGREE_MIN_METHODS})`
+          ? `Compare methods: ${a.n} of ${total} in use (needs ${AGREE_MIN_METHODS})${cmpExcluded.size ? ` · ${cmpExcluded.size} excluded` : ''}`
           : `Compare methods: no score (${a.why})`;
         elAgree.title = a.n < AGREE_MIN_METHODS ? 'Open the Decomposition box and use "Run missing" to compute the other methods.' : '';
         elAgree.appendChild(makeInfo(AGREE_INFO, { left: true, label: 'About Compare methods' }));
@@ -3320,9 +3373,11 @@ function monthStartWeeks(isoYear) {
             ? `The influence (${fmtPct(infPct)}) is only a little bigger than the method spread (${pct(a.score)}): judge it with care.`
             : `The influence (${fmtPct(infPct)}) is smaller than the method spread (${pct(a.score)}): the data cannot confirm or reject it.`;
       }
-      txt.textContent = `${words[a.level]} · ${a.n}/${total}${inf ? ` · ${inf}` : ''}`;
+      const nEx = cmpExcluded.size;
+      txt.textContent = `${words[a.level]} · ${a.n}/${total}${nEx ? ` (${nEx} excluded)` : ''}${inf ? ` · ${inf}` : ''}`;
       elAgree.title = [
         `Methods compared: ${a.names.join(', ')}.`,
+        nEx ? `Excluded by you: ${CMP_METHODS.filter(s => cmpExcluded.has(stlSuffix(s))).map(stlShort).join(', ')}.` : '',
         `Spread of their trends over the last ${Math.round(AGREE_WINDOW_DAYS / 7)} weeks: ${pct(a.score)} (most days), ${pct(a.end)} on the last day.`,
         `Green below ${pct(AGREE_GREEN)}, red above ${pct(AGREE_RED)}.`,
         a.odd ? `Most of the difference comes from ${a.odd}.` : '',
@@ -8904,8 +8959,8 @@ function renderTriage() {
   }
   // Cache key suffix: none for the defaults, so results cached before 0.33.0 stay valid
   const stlSuffix = o => (o.seasonal_method === 'str' ? '_str' : o.seasonal_deg === 0 ? '_sd0' : '') + (o.stl_extend ? '_ext' : '');
-  const stlLabel = o => `Seasonal fit ${o.seasonal_method === 'str' ? 'STR (AutoSTRAsync)' : o.seasonal_deg === 0 ? 'flat (0)' : 'line (1)'}` +
-    ` · End extension ${o.stl_extend ? 'on' : 'off'}`;
+  const stlLabel = o => `${o.seasonal_method === 'str' ? 'STR (AutoSTRAsync)' : o.seasonal_deg === 0 ? 'STL · stable season' : 'STL · adaptive season'}` +
+    ` · End correction ${o.stl_extend ? 'on' : 'off'}`;
   // '' when STR can run; else why not (engine older than 1.3, or stR.js not loaded)
   function strBlocker() {
     try {
