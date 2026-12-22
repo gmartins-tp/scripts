@@ -1,5 +1,5 @@
 {
-  "latest": "0.45.0",
+  "latest": "0.45.1",
   "min": "0.37.0",
-  "message": "Weekly Seasonality chart mods"
+  "message": "Rebranding"
 }
