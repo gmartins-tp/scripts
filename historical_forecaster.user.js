@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Historical Forecast - AI Starter
 // @namespace    http://tampermonkey.net/
-// @version      0.45.0
+// @version      0.45.1
 // @description  ForecastIQ: validate system and influenced forecasts (Alpha + Lambda) with statistical seasonality models, machine-learning week clusters and a local AI assistant. Runs in the browser; no external server.
 // @author       Gil Martins
 // @match        https://prod-rm.tp.proscloud.com/market/forecast/*
@@ -32,6 +32,9 @@
 // ==/UserScript==
 
 // ─── ForecastIQ (was: Historical Forecast - AI Starter) ─────────────────────
+// 0.45.1 (Local)
+//  - Hide experimental AI by default; set ENABLE_EXPERIMENTAL_AI to true to restore it.
+//
 // 0.45.0 (Local)
 //  - Compare methods, step 2: Weekly Seasonality chart gets the same band (lowest → highest Historical Mean of the
 //    methods, per ISO week) and a dotted median line, in the chosen scale (Absolute / Relative).
@@ -400,6 +403,9 @@
 (function() {
   'use strict';
 
+  // Show Ask AI, Influence Triage Explain, and AI assistant (test).
+  const ENABLE_EXPERIMENTAL_AI = false;
+
   if (typeof Chart === 'undefined') {
     console.error('[RM AI] Chart.js not loaded. Ensure @require is in the metadata block.');
     return;
@@ -410,7 +416,7 @@
   Chart.defaults.font.size = 11;
   Chart.defaults.color = '#475569';
 
-  const UI_VERSION = '0.45.0-local';
+  const UI_VERSION = '0.45.1-local';
 
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -2301,7 +2307,7 @@ function monthStartWeeks(isoYear) {
           <button class="stl-tab active" data-tab="time-series">Time Series &amp; Seasonality</button>
           <button class="stl-tab" data-tab="booking-curve">DCP Demand Profile</button>
           <button class="stl-tab" data-tab="triage">Influence Triage</button>
-          <button class="stl-tab stl-tab--ask" data-tab="ask">✨ Ask AI</button>
+          ${ENABLE_EXPERIMENTAL_AI ? `<button class="stl-tab stl-tab--ask" data-tab="ask">✨ Ask AI</button>` : ''}
           <button class="stl-tab" data-tab="correlation">Correlation</button>
           <button class="stl-tab" data-tab="week-clusters">Week Clusters</button>
           <button class="stl-tab" data-tab="quality">Data Quality</button>
@@ -2412,6 +2418,7 @@ function monthStartWeeks(isoYear) {
               <div id="triage-wrap"></div>
             </div>
           </div>
+          ${ENABLE_EXPERIMENTAL_AI ? `
           <!-- TAB: ✨ Ask AI (conversation about the data) -->
           <div class="stl-tab-panel" data-panel="ask">
             <div class="stl-chart-box stl-ask-box">
@@ -2419,6 +2426,7 @@ function monthStartWeeks(isoYear) {
               <div id="ask-wrap"></div>
             </div>
           </div>
+          ` : ''}
           <!-- TAB: Clusters of DCP × departure time × week -->
           <div class="stl-tab-panel" data-panel="week-clusters">
             <div class="stl-chart-box">
@@ -8041,6 +8049,7 @@ const ASK_SUGGEST = [
 ];
 
 function renderAsk() {
+  if (!ENABLE_EXPERIMENTAL_AI) return;
   const wrap = modalEl.querySelector('#ask-wrap');
   if (!wrap) return;
   if (wrap.dataset.built) { askRender?.(); return; }
@@ -8186,15 +8195,15 @@ function renderTriage() {
     return;
   }
   const rows = triageRows(type);
-  wrap.appendChild(buildAiBar());
+  if (ENABLE_EXPERIMENTAL_AI) wrap.appendChild(buildAiBar());
   wrap.appendChild(mk('div', 'stl-q-counts',
-    `${name}: ${rows.length} influenced series (|influence| ≥ ${(TRIAGE_MIN_INFLUENCE * 100).toFixed(1)}%). Click a row to open it; ✨ Explain asks the local AI.`));
+    `${name}: ${rows.length} influenced series (|influence| ≥ ${(TRIAGE_MIN_INFLUENCE * 100).toFixed(1)}%). Click a row to open it.${ENABLE_EXPERIMENTAL_AI ? ' ✨ Explain asks the local AI.' : ''}`));
   if (!rows.length) return;
 
   const table = mk('table', 'curve-table stl-triage');
   const head = mk('tr');
   ['#', 'Departure time', 'DCP', 'Influence vs system', 'Max |z| influenced',
-   'Max shift by influence (σ)', 'Weeks', 'Series', 'Worst week verdict', 'AI']
+   'Max shift by influence (σ)', 'Weeks', 'Series', 'Worst week verdict', ...(ENABLE_EXPERIMENTAL_AI ? ['AI'] : [])]
     .forEach(h => head.appendChild(mk('th', null, h)));
   table.appendChild(head);
 
@@ -8214,6 +8223,10 @@ function renderTriage() {
       `${ind ? 'Indicative · ' : ''}${r.worst.text}${r.nWeeks && r.worst !== VERDICT.na ? ` (${r.nWorst} wk)` : ''}`));
     tr.appendChild(tf);
 
+    tr.addEventListener('click', () => goToSeries(type, r.dcp, r.dep));
+    table.appendChild(tr);
+    if (!ENABLE_EXPERIMENTAL_AI) return;
+
     // ✨ Explain: opens a row below with the local AI's recommendation (kept while the modal is open)
     const key = `${type}|${r.dep}|${r.dcp}`;
     const tdAi = mk('td', 'stl-ai-td');
@@ -8222,8 +8235,6 @@ function renderTriage() {
     bAi.title = 'Ask the local AI whether this influence looks reasonable';
     tdAi.appendChild(bAi);
     tr.appendChild(tdAi);
-    tr.addEventListener('click', () => goToSeries(type, r.dcp, r.dep));
-    table.appendChild(tr);
 
     const trAi = mk('tr', 'stl-ai-row');
     const tdPanel = mk('td');
@@ -8655,6 +8666,7 @@ function renderTriage() {
     }
 
     function selectTab(name) {
+      if (name === 'ask' && !ENABLE_EXPERIMENTAL_AI) name = 'time-series';
       tabs.forEach(t => t.classList.toggle('active', t.dataset.tab === name));
       panels.forEach(p => p.classList.toggle('active', p.dataset.panel === name));
       applyTabControls(name);
